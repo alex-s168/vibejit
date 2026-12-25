@@ -580,6 +580,32 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
     speedup = round(base_us / max(best_us, 1e-6), 3)
     tui.finish(winner, speedup, cache_hit=False)
 
+    # Extract real rendered OpenCL/GPU source from the winning program for the viewer's Codegen tab
+    best_src = ""
+    try:
+        win_prg = base_prg
+        if winner != "base":
+            _, win_comp = tg_search._try_compile((9999, best_sched))
+            if win_comp is not None:
+                win_prg, _ = win_comp
+        # tinygrad ProgramSpec stores rendered source on src[2].arg or src[0].arg.src
+        for candidate in (
+            getattr(getattr(win_prg, "src", [None])[0], "arg", None),
+            win_prg,
+        ):
+            s_txt = getattr(candidate, "src", None)
+            if isinstance(s_txt, str) and len(s_txt) > 10:
+                best_src = s_txt
+                break
+        if not best_src and hasattr(win_prg, "src") and isinstance(win_prg.src, tuple):
+            for node in win_prg.src:
+                a = getattr(node, "arg", None)
+                if isinstance(a, str) and ("__kernel" in a or "void " in a or "main(" in a):
+                    best_src = a
+                    break
+    except Exception:
+        best_src = ""
+
     entry = {
         "ok": True,
         "name": name,
@@ -594,7 +620,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
         "opt_indices": best_opt_chain,
         "best_gws": [],
         "best_lws": None,
-        "best_src": "",
+        "best_src": best_src,
         "run_cost_usd": round(tui.run_cost_usd, 8),
         "trials": trials,
     }
