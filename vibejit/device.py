@@ -43,7 +43,7 @@ def register_vibejit_device() -> bool:
         if sub == "VIBEJIT-WEBGPU":
             return "WEBGPU"
         if sub == "VIBEJIT-VK":
-            return "WEBGPU" if "WEBGPU" in getattr(Device, "_devices", []) else "CL"
+            return "VIBEJIT-VK"
         return "CL"
 
     for alias in ("VIBEJIT-CL", "VIBEJIT-WEBGPU", "VIBEJIT-VK"):
@@ -56,6 +56,9 @@ def register_vibejit_device() -> bool:
 
         def _vibejit_get_class(self: Any, ix: str):
             base = ix.split(":", 1)[0].upper()
+            if base == "VIBEJIT-VK":
+                from .ops_vibejit_vk import build_vk_device_class
+                return build_vk_device_class()
             if base.startswith(_VIBEJIT_PREFIX):
                 return orig_get_class(self, _resolve_target(base))
             return orig_get_class(self, ix)
@@ -63,7 +66,7 @@ def register_vibejit_device() -> bool:
         dev_cls.get_class = _vibejit_get_class  # type: ignore[method-assign]
         dev_cls._vibejit_patched = True  # type: ignore[attr-defined]
 
-    if dev_env.startswith(_VIBEJIT_PREFIX):
+    if dev_env.startswith(_VIBEJIT_PREFIX) and dev_env != "VIBEJIT-VK":
         target = _resolve_target(dev_env)
         _VIBEJIT_ACTIVE = True
         os.environ["DEV"] = target

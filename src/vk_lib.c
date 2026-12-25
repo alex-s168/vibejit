@@ -1,0 +1,399 @@
+/*
+ * libvibejit_vk.so — Minimal in-process Vulkan 1.3 Compute Runtime for Intel Arc B580 (Xe2 / Mesa ANV).
+ *
+ * Exposes a flat C ABI for Python ctypes (zero subprocess overhead!):
+ *   int      vj_init(void);
+ *   void*    vj_alloc(uint64_t size);
+ *   void     vj_free(void* ptr);
+ *   int      vj_copyin(void* ptr, const void* src, uint64_t size, uint64_t offset);
+ *   int      vj_copyout(void* ptr, void* dst, uint64_t size, uint64_t offset);
+ *   void*    vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_t push_size, uint32_t subgroup_size);
+ *   void     vj_pipe_destroy(void* pipe);
+ *   double   vj_dispatch(void* pipe, void** bufs, uint32_t nbufs, const void* push, uint32_t push_size,
+ *                        uint32_t gx, uint32_t gy, uint32_t gz, int measure_gpu_ts);
+ *   const char* vj_device_name(void);
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <vulkan/vulkan.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_BUFS 32
+
+typedef struct {
+    VkInstance inst;
+    VkPhysicalDevice pd;
+    VkDevice dev;
+    VkQueue queue;
+    uint32_t qf;
+    VkCommandPool cmd_pool;
+    VkCommandBuffer cmd;
+    VkQueryPool qpool;
+    VkPhysicalDeviceMemoryProperties mp;
+    VkPhysicalDeviceProperties props;
+    int ext_sg_ctrl;
+    int ready;
+} VJCtx;
+
+typedef struct {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    uint64_t size;
+    void* mapped;
+} VJBuf;
+
+typedef struct {
+    VkShaderModule sm;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    VkDescriptorPool dpool;
+    VkDescriptorSet ds;
+    uint32_t nbufs;
+    uint32_t push_size;
+} VJPipe;
+
+static VJCtx g_ctx = {0};
+
+static int find_mem(uint32_t bits, VkMemoryPropertyFlags req) {
+    for (uint32_t i = 0; i < g_ctx.mp.memoryTypeCount; i++) {
+        if ((bits & (1u << i)) && ((g_ctx.mp.memoryTypes[i].propertyFlags & req) == req))
+            return (int)i;
+    }
+    return -1;
+}
+
+static int has_ext(const VkExtensionProperties* exts, uint32_t n, const char* name) {
+    for (uint32_t i = 0; i < n; i++)
+        if (strcmp(exts[i].extensionName, name) == 0) return 1;
+    return 0;
+}
+
+int vj_init(void) {
+    if (g_ctx.ready) return 0;
+
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "vibejit-vk",
+        .apiVersion = VK_API_VERSION_1_3
+    };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app
+    };
+    if (vkCreateInstance(&ici, NULL, &g_ctx.inst) != VK_SUCCESS) return -1;
+
+    uint32_t cnt = 0;
+    vkEnumeratePhysicalDevices(g_ctx.inst, &cnt, NULL);
+    if (cnt == 0) return -2;
+    VkPhysicalDevice* pds = (VkPhysicalDevice*)malloc(cnt * sizeof(VkPhysicalDevice));
+    vkEnumeratePhysicalDevices(g_ctx.inst, &cnt, pds);
+
+    int best = -1;
+    for (uint32_t i = 0; i < cnt; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(pds[i], &p);
+        int score = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 100 : 0) + (p.vendorID == 0x8086 ? 50 : 0);
+        if (score > best) { best = score; g_ctx.pd = pds[i]; }
+    }
+    free(pds);
+
+    vkGetPhysicalDeviceProperties(g_ctx.pd, &g_ctx.props);
+    vkGetPhysicalDeviceMemoryProperties(g_ctx.pd, &g_ctx.mp);
+
+    uint32_t ec = 0;
+    vkEnumerateDeviceExtensionProperties(g_ctx.pd, NULL, &ec, NULL);
+    VkExtensionProperties* exts = (VkExtensionProperties*)malloc(ec * sizeof(*exts));
+    vkEnumerateDeviceExtensionProperties(g_ctx.pd, NULL, &ec, exts);
+    g_ctx.ext_sg_ctrl = has_ext(exts, ec, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    int ext_f16 = has_ext(exts, ec, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    int ext_coop = has_ext(exts, ec, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    int ext_mm = has_ext(exts, ec, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
+    int ext_sg_ext = has_ext(exts, ec, VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME);
+    free(exts);
+
+    uint32_t qfc = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_ctx.pd, &qfc, NULL);
+    VkQueueFamilyProperties* qfs = (VkQueueFamilyProperties*)malloc(qfc * sizeof(*qfs));
+    vkGetPhysicalDeviceQueueFamilyProperties(g_ctx.pd, &qfc, qfs);
+    g_ctx.qf = 0;
+    for (uint32_t i = 0; i < qfc; i++) {
+        if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { g_ctx.qf = i; break; }
+    }
+    free(qfs);
+
+    const char* en_exts[8];
+    uint32_t en_ec = 0;
+    if (g_ctx.ext_sg_ctrl) en_exts[en_ec++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+    if (ext_f16) en_exts[en_ec++] = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
+    if (ext_sg_ext) en_exts[en_ec++] = VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME;
+    if (ext_mm) en_exts[en_ec++] = VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME;
+    if (ext_coop) en_exts[en_ec++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+
+    VkPhysicalDeviceVulkan12Features f12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .shaderFloat16 = ext_f16 ? VK_TRUE : VK_FALSE,
+        .shaderInt8 = ext_f16 ? VK_TRUE : VK_FALSE,
+        .shaderSubgroupExtendedTypes = ext_sg_ext ? VK_TRUE : VK_FALSE,
+        .vulkanMemoryModel = ext_mm ? VK_TRUE : VK_FALSE,
+        .vulkanMemoryModelDeviceScope = ext_mm ? VK_TRUE : VK_FALSE,
+        .storageBuffer8BitAccess = ext_f16 ? VK_TRUE : VK_FALSE,
+    };
+    VkPhysicalDeviceVulkan13Features f13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext = &f12,
+        .subgroupSizeControl = g_ctx.ext_sg_ctrl ? VK_TRUE : VK_FALSE,
+        .computeFullSubgroups = g_ctx.ext_sg_ctrl ? VK_TRUE : VK_FALSE,
+    };
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+        .pNext = &f13,
+        .cooperativeMatrix = ext_coop ? VK_TRUE : VK_FALSE,
+    };
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = g_ctx.qf,
+        .queueCount = 1,
+        .pQueuePriorities = &prio
+    };
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = ext_coop ? (void*)&fcm : (void*)&f13,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = en_ec,
+        .ppEnabledExtensionNames = en_exts
+    };
+    if (vkCreateDevice(g_ctx.pd, &dci, NULL, &g_ctx.dev) != VK_SUCCESS) return -3;
+    vkGetDeviceQueue(g_ctx.dev, g_ctx.qf, 0, &g_ctx.queue);
+
+    VkCommandPoolCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .queueFamilyIndex = g_ctx.qf,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+    };
+    if (vkCreateCommandPool(g_ctx.dev, &cpci, NULL, &g_ctx.cmd_pool) != VK_SUCCESS) return -4;
+
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = g_ctx.cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1
+    };
+    if (vkAllocateCommandBuffers(g_ctx.dev, &cbai, &g_ctx.cmd) != VK_SUCCESS) return -5;
+
+    VkQueryPoolCreateInfo qpci = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2
+    };
+    if (vkCreateQueryPool(g_ctx.dev, &qpci, NULL, &g_ctx.qpool) != VK_SUCCESS) return -6;
+
+    g_ctx.ready = 1;
+    return 0;
+}
+
+const char* vj_device_name(void) {
+    if (!g_ctx.ready && vj_init() != 0) return "unavailable";
+    return g_ctx.props.deviceName;
+}
+
+void* vj_alloc(uint64_t size) {
+    if (!g_ctx.ready && vj_init() != 0) return NULL;
+    if (size < 16) size = 16;
+    VJBuf* b = (VJBuf*)calloc(1, sizeof(VJBuf));
+    b->size = size;
+    VkBufferCreateInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE
+    };
+    if (vkCreateBuffer(g_ctx.dev, &bi, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(g_ctx.dev, b->buf, &mr);
+    // Prefer host-visible + coherent (+ device-local if ReBAR!) for instant zero-copy copyin/copyout
+    int mt = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt < 0) mt = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt < 0) { vkDestroyBuffer(g_ctx.dev, b->buf, NULL); free(b); return NULL; }
+    VkMemoryAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = (uint32_t)mt
+    };
+    if (vkAllocateMemory(g_ctx.dev, &ai, NULL, &b->mem) != VK_SUCCESS) { vkDestroyBuffer(g_ctx.dev, b->buf, NULL); free(b); return NULL; }
+    vkBindBufferMemory(g_ctx.dev, b->buf, b->mem, 0);
+    vkMapMemory(g_ctx.dev, b->mem, 0, mr.size, 0, &b->mapped);
+    return b;
+}
+
+void vj_free(void* ptr) {
+    if (!ptr) return;
+    VJBuf* b = (VJBuf*)ptr;
+    if (b->mapped) vkUnmapMemory(g_ctx.dev, b->mem);
+    if (b->buf) vkDestroyBuffer(g_ctx.dev, b->buf, NULL);
+    if (b->mem) vkFreeMemory(g_ctx.dev, b->mem, NULL);
+    free(b);
+}
+
+int vj_copyin(void* ptr, const void* src, uint64_t size, uint64_t offset) {
+    VJBuf* b = (VJBuf*)ptr;
+    if (!b || !b->mapped) return -1;
+    memcpy((uint8_t*)b->mapped + offset, src, (size_t)size);
+    return 0;
+}
+
+int vj_copyout(void* ptr, void* dst, uint64_t size, uint64_t offset) {
+    VJBuf* b = (VJBuf*)ptr;
+    if (!b || !b->mapped) return -1;
+    memcpy(dst, (const uint8_t*)b->mapped + offset, (size_t)size);
+    return 0;
+}
+
+void* vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_t push_size, uint32_t subgroup_size) {
+    if (!g_ctx.ready && vj_init() != 0) return NULL;
+    if (nbufs > MAX_BUFS) return NULL;
+    VJPipe* p = (VJPipe*)calloc(1, sizeof(VJPipe));
+    p->nbufs = nbufs;
+    p->push_size = push_size;
+
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = (size_t)spv_size,
+        .pCode = (const uint32_t*)spv
+    };
+    if (vkCreateShaderModule(g_ctx.dev, &smci, NULL, &p->sm) != VK_SUCCESS) { free(p); return NULL; }
+
+    VkDescriptorSetLayoutBinding bindings[MAX_BUFS];
+    for (uint32_t i = 0; i < nbufs; i++) {
+        bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = i,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+        };
+    }
+    VkDescriptorSetLayoutCreateInfo dslci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = nbufs,
+        .pBindings = bindings
+    };
+    if (vkCreateDescriptorSetLayout(g_ctx.dev, &dslci, NULL, &p->dsl) != VK_SUCCESS) return NULL;
+
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size };
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &p->dsl,
+        .pushConstantRangeCount = push_size > 0 ? 1 : 0,
+        .pPushConstantRanges = push_size > 0 ? &pcr : NULL
+    };
+    if (vkCreatePipelineLayout(g_ctx.dev, &plci, NULL, &p->pl) != VK_SUCCESS) return NULL;
+
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = subgroup_size
+    };
+    VkPipelineShaderStageCreateInfo ssci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .pNext = (subgroup_size > 0 && g_ctx.ext_sg_ctrl) ? &rss : NULL,
+        .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+        .module = p->sm,
+        .pName = "main"
+    };
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = ssci,
+        .layout = p->pl
+    };
+    if (vkCreateComputePipelines(g_ctx.dev, VK_NULL_HANDLE, 1, &cpci, NULL, &p->pipe) != VK_SUCCESS) return NULL;
+
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nbufs > 0 ? nbufs : 1 };
+    VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &dps
+    };
+    vkCreateDescriptorPool(g_ctx.dev, &dpci, NULL, &p->dpool);
+    VkDescriptorSetAllocateInfo dsai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = p->dpool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &p->dsl
+    };
+    vkAllocateDescriptorSets(g_ctx.dev, &dsai, &p->ds);
+    return p;
+}
+
+void vj_pipe_destroy(void* ptr) {
+    if (!ptr) return;
+    VJPipe* p = (VJPipe*)ptr;
+    if (p->dpool) vkDestroyDescriptorPool(g_ctx.dev, p->dpool, NULL);
+    if (p->pipe) vkDestroyPipeline(g_ctx.dev, p->pipe, NULL);
+    if (p->pl) vkDestroyPipelineLayout(g_ctx.dev, p->pl, NULL);
+    if (p->dsl) vkDestroyDescriptorSetLayout(g_ctx.dev, p->dsl, NULL);
+    if (p->sm) vkDestroyShaderModule(g_ctx.dev, p->sm, NULL);
+    free(p);
+}
+
+double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push, uint32_t push_size,
+                   uint32_t gx, uint32_t gy, uint32_t gz, int measure_gpu_ts) {
+    VJPipe* p = (VJPipe*)pipe_ptr;
+    if (!p || !g_ctx.ready) return -1.0;
+
+    VkDescriptorBufferInfo dbis[MAX_BUFS];
+    VkWriteDescriptorSet writes[MAX_BUFS];
+    for (uint32_t i = 0; i < nbufs; i++) {
+        VJBuf* b = (VJBuf*)bufs[i];
+        dbis[i] = (VkDescriptorBufferInfo){ b->buf, 0, VK_WHOLE_SIZE };
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = p->ds,
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &dbis[i]
+        };
+    }
+    if (nbufs > 0) vkUpdateDescriptorSets(g_ctx.dev, nbufs, writes, 0, NULL);
+
+    vkResetCommandBuffer(g_ctx.cmd, 0);
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(g_ctx.cmd, &bi);
+    if (measure_gpu_ts) {
+        vkCmdResetQueryPool(g_ctx.cmd, g_ctx.qpool, 0, 2);
+        vkCmdWriteTimestamp(g_ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_ctx.qpool, 0);
+    }
+    vkCmdBindPipeline(g_ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    if (nbufs > 0) vkCmdBindDescriptorSets(g_ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &p->ds, 0, NULL);
+    if (push_size > 0 && push) vkCmdPushConstants(g_ctx.cmd, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
+    vkCmdDispatch(g_ctx.cmd, gx, gy, gz);
+    if (measure_gpu_ts) {
+        vkCmdWriteTimestamp(g_ctx.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ctx.qpool, 1);
+    }
+    vkEndCommandBuffer(g_ctx.cmd);
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &g_ctx.cmd
+    };
+    vkQueueSubmit(g_ctx.queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(g_ctx.queue);
+
+    if (measure_gpu_ts) {
+        uint64_t ts[2] = {0, 0};
+        vkGetQueryPoolResults(g_ctx.dev, g_ctx.qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        return ((double)(ts[1] - ts[0]) * (double)g_ctx.props.limits.timestampPeriod) / 1e3; // microseconds!
+    }
+    return 0.0;
+}
