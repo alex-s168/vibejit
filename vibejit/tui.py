@@ -24,6 +24,13 @@ _SESSION_KERNELS_EST = 1
 _SESSION_OPT_TIME = 0.0
 
 
+def set_session_total(n: int) -> None:
+    """Update exact total kernel count discovered from tinygrad's scheduler."""
+    global _SESSION_KERNELS_EST
+    if n > _SESSION_KERNELS_EST:
+        _SESSION_KERNELS_EST = n
+
+
 def _ensure_atexit_newline() -> None:
     global _ATEXIT_REGISTERED
     if _ATEXIT_REGISTERED:

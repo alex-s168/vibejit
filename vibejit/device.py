@@ -301,4 +301,26 @@ def register_vibejit_device() -> bool:
 
         dev_cls.get_class = _vibejit_get_class  # type: ignore[method-assign]
         dev_cls._vibejit_patched = True  # type: ignore[attr-defined]
+
+    # Hook lower_and_compile once so the TUI ETA automatically knows tinygrad's exact kernel count
+    try:
+        import tinygrad.engine.realize as tg_realize
+        from .tui import set_session_total
+        if not getattr(tg_realize, "_vibejit_count_patched", False):
+            orig_lac = tg_realize.lower_and_compile
+
+            def _counting_lac(linear: Any):
+                try:
+                    from tinygrad.uop.ops import Ops
+                    n_k = sum(1 for u in linear.src if u.op is Ops.CALL)
+                    if n_k > 0:
+                        set_session_total(n_k)
+                except Exception:
+                    pass
+                return orig_lac(linear)
+
+            tg_realize.lower_and_compile = _counting_lac  # type: ignore[assignment]
+            tg_realize._vibejit_count_patched = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
     return True
