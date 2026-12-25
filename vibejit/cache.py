@@ -28,6 +28,9 @@ def _default_cache_dir() -> Path:
 DEFAULT_CACHE_DIR = _default_cache_dir()
 
 
+CACHE_SCHEMA_VERSION = 2  # v2: scale-aware L2/cosine verifier + dynamic-scaled coopmat
+
+
 def kernel_fingerprint(
     src_or_ast_key: str,
     global_size: Any = None,
@@ -38,7 +41,7 @@ def kernel_fingerprint(
     """Stable content-addressed fingerprint for a unique kernel."""
     payload = json.dumps(
         {
-            "v": 2,
+            "v": CACHE_SCHEMA_VERSION,
             "name": name,
             "src": src_or_ast_key,
             "gws": list(global_size) if global_size else None,
@@ -60,7 +63,7 @@ def megakernel_fingerprint(
     """Stable content-addressed fingerprint for a megakernel region."""
     payload = json.dumps(
         {
-            "v": 1,
+            "v": CACHE_SCHEMA_VERSION,
             "hw": hw_name,
             "sg": int(sg),
             "kind": kind,
@@ -124,6 +127,8 @@ class VibeJitCache:
         for k, v in self._mem.items():
             if not isinstance(v, dict) or not v.get("ok") or not v.get("verified", True):
                 continue
+            if int(v.get("cache_schema_v", 1)) < CACHE_SCHEMA_VERSION:
+                continue
             if v.get("prog_key") != prog_key:
                 continue
             if target_gws is not None and v.get("orig_gws") and list(v.get("orig_gws")) != target_gws:
@@ -137,6 +142,7 @@ class VibeJitCache:
 
     def put(self, key: str, entry: Dict[str, Any], spv_bytes: Optional[bytes] = None) -> None:
         entry = dict(entry)
+        entry["cache_schema_v"] = CACHE_SCHEMA_VERSION
         entry["updated_at"] = time.time()
         self._mem[key] = entry
         try:

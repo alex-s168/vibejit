@@ -892,7 +892,8 @@ def _select_tile_configs(spec: ContractionSpec, hw: HWProfile) -> List[Tuple[str
         slm_a = max(BM * (BK + 8), BK * (BM + 8)) * 2
         slm_b = max(BK * (BN + 8), BN * (BK + 8)) * 2
         slm_c = num_sg * cm * (cn + 4) * 4
-        if slm_a + slm_b + slm_c > hw.max_shared_bytes:
+        slm_scale = num_sg * 8
+        if slm_a + slm_b + slm_c + slm_scale > hw.max_shared_bytes:
             continue
         lbl = f"xmx_{BM}x{BN}x{BK}"
         # Heuristic priority tailored to problem aspect ratio
@@ -942,16 +943,19 @@ def _emit_hoisted_tile_loader(
     slm_name: str,                 # "sA" or "sB"
     slm_stride: int,
     k_overrides: Optional[Dict[Any, int]] = None,
-) -> Tuple[List[str], List[str]]:
+) -> Tuple[List[str], List[str], List[str]]:
     """
-    Emit `(pre_loop_stmts, in_loop_stmts)` for loading `sA` or `sB` with:
+    Emit `(pre_loop_stmts, spec_load_stmts, reload_stmts)` for loading `sA` or `sB` with:
       1. 100% coalesced global memory access along the unit-stride dimension (`outer_fast` vs `k_fast`)
       2. Loop-invariant coordinate decomposition hoisted BEFORE the K-loop (when `outer_fast`)
          or hoisted ONCE per K-tile (when `k_fast`)!
-      3. Bank-conflict-free unit-stride SLM writes!
+      3. Zero-spill Speculative Self-Calibrating Power-of-2 Exponent Scaling:
+         - `spec_load_stmts` loads directly into SLM using the current running power-of-2
+           `scale_{pfx}` while tracking `loc_max_{pfx}` — ZERO register arrays, ZERO spills!
+         - `reload_stmts` is emitted only in the cold rescale branch (typically executed 0 times
+           on forward kernels and 1 time on k0=0 of tiny-gradient backward kernels, hitting L1).
     """
     pre: List[str] = []
-    body: List[str] = []
     pfx = side.lower()
 
     # Always store sA as RowMajor [BM][BK + pad] and sB as RowMajor [BK][BN + pad]
@@ -962,93 +966,109 @@ def _emit_hoisted_tile_loader(
             return f"{slm_name}[{ol_var} * {slm_stride} + {kl_var}] = {val_var};"
         return f"{slm_name}[{kl_var} * {slm_stride} + {ol_var}] = {val_var};"
 
-    if outer_fast:
-        if outer_tile <= wg_thr and (wg_thr % outer_tile == 0):
-            # Each thread owns ONE fixed `outer_local = tid % outer_tile` for the ENTIRE K-loop!
-            slow_stride = wg_thr // outer_tile
-            pre.append(f"  int {pfx}_ol = int(tid) & {outer_tile - 1};" if (outer_tile & (outer_tile - 1)) == 0 else f"  int {pfx}_ol = int(tid) % {outer_tile};")
-            pre.append(f"  int {pfx}_k0 = int(tid) >> {outer_tile.bit_length() - 1};" if (outer_tile & (outer_tile - 1)) == 0 else f"  int {pfx}_k0 = int(tid) / {outer_tile};")
-            pre.append(f"  int {pfx}_go = {outer_base_var} + {pfx}_ol;")
-            pre.append(f"  bool {pfx}_ov = ({pfx}_go < {outer_size});")
-            o_stmts, o_map = _decompose_linear_index(f"{pfx}_go", outer_ranges, f"{pfx}_ro")
-            pre.extend([f"  {s}" for s in o_stmts])
+    def _build_body(track_max: bool, indent: str) -> List[str]:
+        body: List[str] = []
+        if track_max:
+            body.append(f"{indent}float loc_max_{pfx} = 0.0;")
+        tag = "" if track_max else "r"
 
-            k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk", k_ranges, f"{pfx}_rk", dim_overrides=k_overrides)
-            em = _GLSLExprEmitter({**b_map, **o_map, **k_map})
-            val_s = em.emit(expr)
-
-            body.append(f"    for (int {pfx}_kl = {pfx}_k0; {pfx}_kl < {k_tile}; {pfx}_kl += {slow_stride}) {{")
-            body.append(f"      int {pfx}_gk = k0 + {pfx}_kl;")
-            body.append(f"      float16_t {pfx}_v = float16_t(0.0);")
-            body.append(f"      if ({pfx}_ov && {pfx}_gk < {k_size}) {{")
-            body.extend([f"        {s}" for s in k_stmts])
-            body.extend([f"        {s}" for s in em.stmts])
-            body.append(f"        {pfx}_v = float16_t(clamp({val_s}, -65504.0, 65504.0));")
-            body.append("      }")
-            body.append(f"      {_slm_write(f'{pfx}_ol', f'{pfx}_kl', f'{pfx}_v')}")
-            body.append("    }")
+        if outer_fast:
+            if outer_tile <= wg_thr and (wg_thr % outer_tile == 0):
+                slow_stride = wg_thr // outer_tile
+                k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk{tag}", k_ranges, f"{pfx}_rk{tag}", dim_overrides=k_overrides)
+                em = _GLSLExprEmitter({**b_map, **o_map_shared, **k_map})
+                val_s = em.emit(expr)
+                body.append(f"{indent}for (int {pfx}_kl{tag} = {pfx}_k0; {pfx}_kl{tag} < {k_tile}; {pfx}_kl{tag} += {slow_stride}) {{")
+                body.append(f"{indent}  int {pfx}_gk{tag} = k0 + {pfx}_kl{tag};")
+                body.append(f"{indent}  float {pfx}_fv{tag} = 0.0;")
+                body.append(f"{indent}  if ({pfx}_ov && {pfx}_gk{tag} < {k_size}) {{")
+                body.extend([f"{indent}    {s}" for s in k_stmts])
+                body.extend([f"{indent}    {s}" for s in em.stmts])
+                body.append(f"{indent}    {pfx}_fv{tag} = {val_s};")
+                body.append(f"{indent}  }}")
+                if track_max:
+                    body.append(f"{indent}  loc_max_{pfx} = max(loc_max_{pfx}, abs({pfx}_fv{tag}));")
+                body.append(f"{indent}  {_slm_write(f'{pfx}_ol', f'{pfx}_kl{tag}', f'float16_t(clamp({pfx}_fv{tag} * scale_{pfx}, -65504.0, 65504.0))')}")
+                body.append(f"{indent}}}")
+            else:
+                o_stmts, o_map = _decompose_linear_index(f"{pfx}_go{tag}", outer_ranges, f"{pfx}_ro{tag}")
+                k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk{tag}", k_ranges, f"{pfx}_rk{tag}", dim_overrides=k_overrides)
+                em = _GLSLExprEmitter({**b_map, **o_map, **k_map})
+                val_s = em.emit(expr)
+                body.append(f"{indent}for (uint {pfx}_e{tag} = tid; {pfx}_e{tag} < uint({outer_tile * k_tile}); {pfx}_e{tag} += {wg_thr}u) {{")
+                body.append(f"{indent}  int {pfx}_ol{tag} = int({pfx}_e{tag}) % {outer_tile}, {pfx}_kl{tag} = int({pfx}_e{tag}) / {outer_tile};")
+                body.append(f"{indent}  int {pfx}_go{tag} = {outer_base_var} + {pfx}_ol{tag}, {pfx}_gk{tag} = k0 + {pfx}_kl{tag};")
+                body.append(f"{indent}  float {pfx}_fv{tag} = 0.0;")
+                body.append(f"{indent}  if ({pfx}_go{tag} < {outer_size} && {pfx}_gk{tag} < {k_size}) {{")
+                body.extend([f"{indent}    {s}" for s in o_stmts])
+                body.extend([f"{indent}    {s}" for s in k_stmts])
+                body.extend([f"{indent}    {s}" for s in em.stmts])
+                body.append(f"{indent}    {pfx}_fv{tag} = {val_s};")
+                body.append(f"{indent}  }}")
+                if track_max:
+                    body.append(f"{indent}  loc_max_{pfx} = max(loc_max_{pfx}, abs({pfx}_fv{tag}));")
+                body.append(f"{indent}  {_slm_write(f'{pfx}_ol{tag}', f'{pfx}_kl{tag}', f'float16_t(clamp({pfx}_fv{tag} * scale_{pfx}, -65504.0, 65504.0))')}")
+                body.append(f"{indent}}}")
         else:
-            o_stmts, o_map = _decompose_linear_index(f"{pfx}_go", outer_ranges, f"{pfx}_ro")
-            k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk", k_ranges, f"{pfx}_rk", dim_overrides=k_overrides)
-            em = _GLSLExprEmitter({**b_map, **o_map, **k_map})
-            val_s = em.emit(expr)
-            body.append(f"    for (uint {pfx}_e = tid; {pfx}_e < uint({outer_tile * k_tile}); {pfx}_e += {wg_thr}u) {{")
-            body.append(f"      int {pfx}_ol = int({pfx}_e) % {outer_tile}, {pfx}_kl = int({pfx}_e) / {outer_tile};")
-            body.append(f"      int {pfx}_go = {outer_base_var} + {pfx}_ol, {pfx}_gk = k0 + {pfx}_kl;")
-            body.append(f"      float16_t {pfx}_v = float16_t(0.0);")
-            body.append(f"      if ({pfx}_go < {outer_size} && {pfx}_gk < {k_size}) {{")
-            body.extend([f"        {s}" for s in o_stmts])
-            body.extend([f"        {s}" for s in k_stmts])
-            body.extend([f"        {s}" for s in em.stmts])
-            body.append(f"        {pfx}_v = float16_t(clamp({val_s}, -65504.0, 65504.0));")
-            body.append("      }")
-            body.append(f"      {_slm_write(f'{pfx}_ol', f'{pfx}_kl', f'{pfx}_v')}")
-            body.append("    }")
-    else:
-        if k_tile <= wg_thr and (wg_thr % k_tile == 0):
-            slow_stride = wg_thr // k_tile
-            pre.append(f"  int {pfx}_kl = int(tid) & {k_tile - 1};" if (k_tile & (k_tile - 1)) == 0 else f"  int {pfx}_kl = int(tid) % {k_tile};")
-            pre.append(f"  int {pfx}_o0 = int(tid) >> {k_tile.bit_length() - 1};" if (k_tile & (k_tile - 1)) == 0 else f"  int {pfx}_o0 = int(tid) / {k_tile};")
+            if k_tile <= wg_thr and (wg_thr % k_tile == 0):
+                slow_stride = wg_thr // k_tile
+                k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk{tag}", k_ranges, f"{pfx}_rk{tag}", dim_overrides=k_overrides)
+                o_stmts, o_map = _decompose_linear_index(f"{pfx}_go{tag}", outer_ranges, f"{pfx}_ro{tag}")
+                em = _GLSLExprEmitter({**b_map, **o_map, **k_map})
+                val_s = em.emit(expr)
+                body.append(f"{indent}{{")
+                body.append(f"{indent}  int {pfx}_gk{tag} = k0 + {pfx}_kl;")
+                body.append(f"{indent}  bool {pfx}_kv{tag} = ({pfx}_gk{tag} < {k_size});")
+                body.extend([f"{indent}  {s}" for s in k_stmts])
+                body.append(f"{indent}  for (int {pfx}_ol{tag} = {pfx}_o0; {pfx}_ol{tag} < {outer_tile}; {pfx}_ol{tag} += {slow_stride}) {{")
+                body.append(f"{indent}    int {pfx}_go{tag} = {outer_base_var} + {pfx}_ol{tag};")
+                body.append(f"{indent}    float {pfx}_fv{tag} = 0.0;")
+                body.append(f"{indent}    if ({pfx}_kv{tag} && {pfx}_go{tag} < {outer_size}) {{")
+                body.extend([f"{indent}      {s}" for s in o_stmts])
+                body.extend([f"{indent}      {s}" for s in em.stmts])
+                body.append(f"{indent}      {pfx}_fv{tag} = {val_s};")
+                body.append(f"{indent}    }}")
+                if track_max:
+                    body.append(f"{indent}    loc_max_{pfx} = max(loc_max_{pfx}, abs({pfx}_fv{tag}));")
+                body.append(f"{indent}    {_slm_write(f'{pfx}_ol{tag}', f'{pfx}_kl', f'float16_t(clamp({pfx}_fv{tag} * scale_{pfx}, -65504.0, 65504.0))')}")
+                body.append(f"{indent}  }}")
+                body.append(f"{indent}}}")
+            else:
+                o_stmts, o_map = _decompose_linear_index(f"{pfx}_go{tag}", outer_ranges, f"{pfx}_ro{tag}")
+                k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk{tag}", k_ranges, f"{pfx}_rk{tag}", dim_overrides=k_overrides)
+                em = _GLSLExprEmitter({**b_map, **o_map, **k_map})
+                val_s = em.emit(expr)
+                body.append(f"{indent}for (uint {pfx}_e{tag} = tid; {pfx}_e{tag} < uint({outer_tile * k_tile}); {pfx}_e{tag} += {wg_thr}u) {{")
+                body.append(f"{indent}  int {pfx}_kl{tag} = int({pfx}_e{tag}) % {k_tile}, {pfx}_ol{tag} = int({pfx}_e{tag}) / {k_tile};")
+                body.append(f"{indent}  int {pfx}_go{tag} = {outer_base_var} + {pfx}_ol{tag}, {pfx}_gk{tag} = k0 + {pfx}_kl{tag};")
+                body.append(f"{indent}  float {pfx}_fv{tag} = 0.0;")
+                body.append(f"{indent}  if ({pfx}_go{tag} < {outer_size} && {pfx}_gk{tag} < {k_size}) {{")
+                body.extend([f"{indent}    {s}" for s in o_stmts])
+                body.extend([f"{indent}    {s}" for s in k_stmts])
+                body.extend([f"{indent}    {s}" for s in em.stmts])
+                body.append(f"{indent}    {pfx}_fv{tag} = {val_s};")
+                body.append(f"{indent}  }}")
+                if track_max:
+                    body.append(f"{indent}  loc_max_{pfx} = max(loc_max_{pfx}, abs({pfx}_fv{tag}));")
+                body.append(f"{indent}  {_slm_write(f'{pfx}_ol{tag}', f'{pfx}_kl{tag}', f'float16_t(clamp({pfx}_fv{tag} * scale_{pfx}, -65504.0, 65504.0))')}")
+                body.append(f"{indent}}}")
+        return body
 
-            k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk", k_ranges, f"{pfx}_rk", dim_overrides=k_overrides)
-            o_stmts, o_map = _decompose_linear_index(f"{pfx}_go", outer_ranges, f"{pfx}_ro")
-            em = _GLSLExprEmitter({**b_map, **o_map, **k_map})
-            val_s = em.emit(expr)
+    o_map_shared: Dict[Any, str] = {}
+    if outer_fast and outer_tile <= wg_thr and (wg_thr % outer_tile == 0):
+        pre.append(f"  int {pfx}_ol = int(tid) & {outer_tile - 1};" if (outer_tile & (outer_tile - 1)) == 0 else f"  int {pfx}_ol = int(tid) % {outer_tile};")
+        pre.append(f"  int {pfx}_k0 = int(tid) >> {outer_tile.bit_length() - 1};" if (outer_tile & (outer_tile - 1)) == 0 else f"  int {pfx}_k0 = int(tid) / {outer_tile};")
+        pre.append(f"  int {pfx}_go = {outer_base_var} + {pfx}_ol;")
+        pre.append(f"  bool {pfx}_ov = ({pfx}_go < {outer_size});")
+        o_stmts, o_map_shared = _decompose_linear_index(f"{pfx}_go", outer_ranges, f"{pfx}_ro")
+        pre.extend([f"  {s}" for s in o_stmts])
+    elif (not outer_fast) and k_tile <= wg_thr and (wg_thr % k_tile == 0):
+        pre.append(f"  int {pfx}_kl = int(tid) & {k_tile - 1};" if (k_tile & (k_tile - 1)) == 0 else f"  int {pfx}_kl = int(tid) % {k_tile};")
+        pre.append(f"  int {pfx}_o0 = int(tid) >> {k_tile.bit_length() - 1};" if (k_tile & (k_tile - 1)) == 0 else f"  int {pfx}_o0 = int(tid) / {k_tile};")
 
-            body.append(f"    {{")
-            body.append(f"      int {pfx}_gk = k0 + {pfx}_kl;")
-            body.append(f"      bool {pfx}_kv = ({pfx}_gk < {k_size});")
-            body.extend([f"      {s}" for s in k_stmts])
-            body.append(f"      for (int {pfx}_ol = {pfx}_o0; {pfx}_ol < {outer_tile}; {pfx}_ol += {slow_stride}) {{")
-            body.append(f"        int {pfx}_go = {outer_base_var} + {pfx}_ol;")
-            body.append(f"        float16_t {pfx}_v = float16_t(0.0);")
-            body.append(f"        if ({pfx}_kv && {pfx}_go < {outer_size}) {{")
-            body.extend([f"          {s}" for s in o_stmts])
-            body.extend([f"          {s}" for s in em.stmts])
-            body.append(f"          {pfx}_v = float16_t(clamp({val_s}, -65504.0, 65504.0));")
-            body.append("        }")
-            body.append(f"        {_slm_write(f'{pfx}_ol', f'{pfx}_kl', f'{pfx}_v')}")
-            body.append("      }")
-            body.append("    }")
-        else:
-            o_stmts, o_map = _decompose_linear_index(f"{pfx}_go", outer_ranges, f"{pfx}_ro")
-            k_stmts, k_map = _decompose_linear_index(f"{pfx}_gk", k_ranges, f"{pfx}_rk", dim_overrides=k_overrides)
-            em = _GLSLExprEmitter({**b_map, **o_map, **k_map})
-            val_s = em.emit(expr)
-            body.append(f"    for (uint {pfx}_e = tid; {pfx}_e < uint({outer_tile * k_tile}); {pfx}_e += {wg_thr}u) {{")
-            body.append(f"      int {pfx}_kl = int({pfx}_e) % {k_tile}, {pfx}_ol = int({pfx}_e) / {k_tile};")
-            body.append(f"      int {pfx}_go = {outer_base_var} + {pfx}_ol, {pfx}_gk = k0 + {pfx}_kl;")
-            body.append(f"      float16_t {pfx}_v = float16_t(0.0);")
-            body.append(f"      if ({pfx}_go < {outer_size} && {pfx}_gk < {k_size}) {{")
-            body.extend([f"        {s}" for s in o_stmts])
-            body.extend([f"        {s}" for s in k_stmts])
-            body.extend([f"        {s}" for s in em.stmts])
-            body.append(f"        {pfx}_v = float16_t(clamp({val_s}, -65504.0, 65504.0));")
-            body.append("      }")
-            body.append(f"      {_slm_write(f'{pfx}_ol', f'{pfx}_kl', f'{pfx}_v')}")
-            body.append("    }")
-
-    return pre, body
+    spec_load = _build_body(track_max=True, indent="    ")
+    reload_body = _build_body(track_max=False, indent="      ")
+    return pre, spec_load, reload_body
 
 
 def emit_coopmat_glsl(
@@ -1092,15 +1112,15 @@ def emit_coopmat_glsl(
         # Batch index decomposition (hoisted ONCE at top of main!)
         b_stmts_main, b_map_main = _decompose_linear_index("gb", spec.batch_ranges, "rb")
 
-        # Coalesced + hoisted loaders for sA and sB
-        a_pre, a_load = _emit_hoisted_tile_loader(
+        # Coalesced + hoisted loaders with per-K-tile dynamic power-of-2 exponent scaling
+        a_pre, a_load, a_store = _emit_hoisted_tile_loader(
             "A", spec.a_expr, b_map_main,
             spec.m_ranges, spec.M, BM, "bm",
             spec.k_ranges, spec.K, BK,
             outer_fast=a_m_fast, wg_thr=wg_thr, slm_name="sA", slm_stride=sA_stride,
             k_overrides=spec.k_override_bounds,
         )
-        b_pre, b_load = _emit_hoisted_tile_loader(
+        b_pre, b_load, b_store = _emit_hoisted_tile_loader(
             "B", spec.b_expr, b_map_main,
             spec.n_ranges, spec.N, BN, "bn",
             spec.k_ranges, spec.K, BK,
@@ -1151,14 +1171,23 @@ def emit_coopmat_glsl(
             f"  int bn = int(gl_WorkGroupID.x) * {BN};",
         ]
 
-    # Fully unrolled SSA coopmat accumulator declarations & inner K-step MMA!
-    acc_decls = []
+    # Fully unrolled SSA coopmat accumulator declarations & pure in-place DPAS MMA!
+    acc_decls = [
+        "  int shift_a = 0, shift_b = 0, cur_sum = 0;",
+        "  float scale_a = 1.0, scale_b = 1.0;",
+        "  bool has_acc = false;",
+    ]
     for i in range(tiles_m):
         for j in range(tiles_n):
             acc_decls.append(
                 f"  coopmat<float, gl_ScopeSubgroup, {cm}, {cn}, gl_MatrixUseAccumulator> acc_{i}_{j} = "
                 f"coopmat<float, gl_ScopeSubgroup, {cm}, {cn}, gl_MatrixUseAccumulator>(0.0);"
             )
+
+    rescale_acc_lines = []
+    for i in range(tiles_m):
+        for j in range(tiles_n):
+            rescale_acc_lines.append(f"        acc_{i}_{j} = acc_{i}_{j} * r_fac;")
 
     mma_lines = []
     for kk in range(0, BK, ck):
@@ -1180,11 +1209,16 @@ def emit_coopmat_glsl(
                 mma_lines.append(f"      acc_{i}_{j} = coopMatMulAdd(ma_{i}, mb_{j}, acc_{i}_{j});")
         mma_lines.append("    }")
 
-    # Subgroup-private tiny sC epilogue (zero workgroup barrier needed!)
+    # Subgroup-private tiny sC epilogue with exact power-of-2 unscaling (ONCE per output element!)
     epilogue_lines = [
-        f"  int sg_id = sg_y * {sg_z} + sg_z;",
         f"  int sc_base = sg_id * {sC_sg_stride};",
         f"  uint lane = gl_LocalInvocationID.x;",
+        "  int ep_h1 = cur_sum / 2;",
+        "  int ep_h2 = cur_sum - ep_h1;",
+        "  float ep_inv1 = uintBitsToFloat(uint(127 - ep_h1) << 23u);",
+        "  float ep_inv2 = uintBitsToFloat(uint(127 - ep_h2) << 23u);",
+        "  bool ep_single = (cur_sum >= -120 && cur_sum <= 120);",
+        "  float ep_inv = ep_single ? uintBitsToFloat(uint(127 - cur_sum) << 23u) : 1.0;",
     ]
     for i in range(tiles_m):
         for j in range(tiles_n):
@@ -1196,11 +1230,74 @@ def emit_coopmat_glsl(
                 f"    int gm = bm + sg_y * {tiles_m * cm} + {i * cm} + r;",
                 f"    int gn = bn + sg_z * {tiles_n * cn} + {j * cn} + c;",
                 f"    if (gm < {spec.M} && gn < {spec.N}) {{",
-                f"      store_out(gb, gm, gn, sC[sc_base + r * {sC_stride} + c]);",
+                f"      float raw_v = sC[sc_base + r * {sC_stride} + c];",
+                "      float out_v = ep_single ? (raw_v * ep_inv) : ((raw_v * ep_inv1) * ep_inv2);",
+                "      store_out(gb, gm, gn, out_v);",
                 "    }",
                 "  }",
                 "  subgroupMemoryBarrierShared();",
             ])
+
+    # Speculative self-calibrating scale check (shares the EXACT single barrier after sA/sB load!)
+    scale_check_lines = [
+        "    float sgm_a = subgroupMax(loc_max_a);",
+        "    float sgm_b = subgroupMax(loc_max_b);",
+        "    if (gl_LocalInvocationID.x == 0u) {",
+        "      sMaxA[sg_id] = sgm_a;",
+        "      sMaxB[sg_id] = sgm_b;",
+        "    }",
+        "    barrier();",
+        "    float wg_max_a = 0.0;",
+        "    float wg_max_b = 0.0;",
+        f"    for (int s_i = 0; s_i < {num_sg}; s_i++) {{",
+        "      wg_max_a = max(wg_max_a, sMaxA[s_i]);",
+        "      wg_max_b = max(wg_max_b, sMaxB[s_i]);",
+        "    }",
+        "    if (wg_max_a == 0.0 || wg_max_b == 0.0) {",
+        "      barrier();",
+        "      continue;",
+        "    }",
+        "    float sa_max = wg_max_a * scale_a;",
+        "    float sb_max = wg_max_b * scale_b;",
+        "    bool a_bad = (sa_max < 0.5 || sa_max > 16384.0);",
+        "    bool b_bad = (sb_max < 0.5 || sb_max > 16384.0);",
+        "    if (a_bad || b_bad) {",
+        "      int new_sa = shift_a;",
+        "      int new_sb = shift_b;",
+        "      if (a_bad) {",
+        "        int exp_a = clamp(int((floatBitsToUint(wg_max_a) >> 23u) & 0xFFu) - 127, -126, 126);",
+        "        new_sa = clamp(6 - exp_a, -120, 120);",
+        "      }",
+        "      if (b_bad) {",
+        "        int exp_b = clamp(int((floatBitsToUint(wg_max_b) >> 23u) & 0xFFu) - 127, -126, 126);",
+        "        new_sb = clamp(6 - exp_b, -120, 120);",
+        "      }",
+        "      int new_sum = new_sa + new_sb;",
+        "      if (has_acc && (new_sum - cur_sum > 50)) {",
+        "        barrier();",
+        "        continue;",
+        "      }",
+        "      if (has_acc && new_sum != cur_sum) {",
+        "        int d_shift = new_sum - cur_sum;",
+        "        float r_fac = (d_shift < -120) ? 0.0 : uintBitsToFloat(uint(127 + d_shift) << 23u);",
+        *rescale_acc_lines,
+        "      }",
+        "      shift_a = new_sa;",
+        "      shift_b = new_sb;",
+        "      cur_sum = new_sum;",
+        "      scale_a = uintBitsToFloat(uint(shift_a + 127) << 23u);",
+        "      scale_b = uintBitsToFloat(uint(shift_b + 127) << 23u);",
+        "      barrier();",
+        "      if (a_bad) {",
+        *a_store,
+        "      }",
+        "      if (b_bad) {",
+        *b_store,
+        "      }",
+        "      barrier();",
+        "    }",
+        "    has_acc = true;",
+    ]
 
     shader = "\n".join([
         "#version 460",
@@ -1208,6 +1305,7 @@ def emit_coopmat_glsl(
         "#extension GL_KHR_cooperative_matrix : enable",
         "#extension GL_KHR_memory_scope_semantics : enable",
         "#extension GL_KHR_shader_subgroup_basic : enable",
+        "#extension GL_KHR_shader_subgroup_arithmetic : enable",
         "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable",
         "#extension GL_EXT_shader_16bit_storage : enable",
         "",
@@ -1217,6 +1315,8 @@ def emit_coopmat_glsl(
         f"shared float16_t sA[{sA_elems}];",
         f"shared float16_t sB[{sB_elems}];",
         f"shared float sC[{sC_elems}];",
+        f"shared float sMaxA[{num_sg}];",
+        f"shared float sMaxB[{num_sg}];",
         "",
         "void store_out(int gb, int gm, int gn, float acc_val) {",
         *[f"  {s}" for s in b_stmts_c],
@@ -1230,6 +1330,7 @@ def emit_coopmat_glsl(
         "  uint tid = gl_LocalInvocationIndex;",
         "  int sg_y = int(gl_LocalInvocationID.y);",
         "  int sg_z = int(gl_LocalInvocationID.z);",
+        f"  int sg_id = sg_y * {sg_z} + sg_z;",
         "  int gb = int(gl_WorkGroupID.z);",
         *wg_coord_lines,
         *[f"  {s}" for s in b_stmts_main],
@@ -1241,7 +1342,7 @@ def emit_coopmat_glsl(
         f"  for (int k0 = 0; k0 < {spec.K}; k0 += {BK}) {{",
         *a_load,
         *b_load,
-        "    barrier();",
+        *scale_check_lines,
         *mma_lines,
         "    barrier();",
         "  }",

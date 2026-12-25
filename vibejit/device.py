@@ -355,18 +355,6 @@ if _HAS_TINYGRAD:
                         GLOBAL_PROFILER.mark_tuned(self.prog_key)
                     return
 
-            if not do_agent:
-                # Fallback exact fingerprint check for older cache entries without orig_gws
-                mode_sig = "vk_v2|auto=1:10|agent=0:0"
-                fp = kernel_fingerprint(self.prog_key or self.src, gws, lws, name=self.name, dtype_sig=mode_sig)
-                hit = cache.get(fp)
-                if hit and hit.get("ok") and hit.get("verified", True):
-                    spv = cache.load_spv(fp)
-                    if spv:
-                        bg = hit.get("best_gws") or list(gws)
-                        self.apply_tuned(spv, int(hit.get("subgroup_size", 32)), gws, (int(bg[0]), int(bg[1]), int(bg[2])), hit.get("best_src", self.src))
-                        GLOBAL_PROFILER.mark_tuned(self.prog_key)
-
         def apply_tuned(
             self,
             spv: bytes,

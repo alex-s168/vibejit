@@ -253,7 +253,7 @@ def optimize_hot_kernel(
             return cached_spv, int(hit.get("subgroup_size", 32)), best_gws, hit.get("best_src", slang_src)
 
     next_total_rounds = prev_rounds_done + planned_agent
-    mode_sig = f"vk_v3|cm=1|auto=1:{auto_trials_cap}|agent={int(allow_agent_here)}:{next_total_rounds}"
+    mode_sig = f"vk_v4|cm=dyn2|auto=1:{auto_trials_cap}|agent={int(allow_agent_here)}:{next_total_rounds}"
     fp_key = kernel_fingerprint(prog_key or slang_src, gws, lws, name=name, dtype_sig=mode_sig)
 
     # Snapshot initial writable buffers + capture golden output from baseline
@@ -283,9 +283,9 @@ def optimize_hot_kernel(
         vr_ok, vr_err, vr_msg = True, 0.0, ""
         if verifier is not None and verifier.active:
             if fp16_accum:
-                vr = verifier.verify_current(atol=1e-2, rtol=1e-2)
+                vr = verifier.verify_current(atol=1e-2, rtol=1e-2, max_l2_rel=0.015, min_cos=0.9998)
             else:
-                vr = verifier.verify_current()
+                vr = verifier.verify_current(atol=1e-3, rtol=1e-3, max_l2_rel=0.005, min_cos=0.99995)
             vr_ok, vr_err, vr_msg = vr.verified, vr.max_abs_err, vr.error
         if not vr_ok:
             return True, False, t0_us, vr_err, vr_msg
