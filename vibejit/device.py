@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
-from .compiler import ROOT, compile_slang_to_spv, lookup_slang_for_spv
+from .compiler import ROOT, compile_slang_to_spv, lookup_meta_for_spv, lookup_slang_for_spv, save_meta_for_spv
 from .optimizer import optimize_slang_kernel
 
 _LIB: Optional[ctypes.CDLL] = None
@@ -232,9 +232,27 @@ if _HAS_TINYGRAD:
             if not self._opt_done and self.src:
                 self._opt_done = True
                 k_name = "vk_" + hashlib.sha256(self.src.encode("utf-8")).hexdigest()[:6]
+                # Estimate real FLOPs & memory bytes from rendered Slang + buffer signature / dispatch grid
+                meta = lookup_meta_for_spv(self.spv)
+                est_flops = float(meta.get("flops", 0.0))
+                est_bytes = float(meta.get("bytes", 0.0))
+                if est_flops <= 0 or est_bytes <= 0:
+                    elems = max(1, gws[0] * gws[1] * gws[2])
+                    # Count buffer accesses and arithmetic ops per thread from Slang source
+                    n_loads = max(1, self.src.count("["))
+                    n_alu = max(1, sum(self.src.count(op) for op in (" + ", " - ", " * ", " / ", "exp2(", "log2(", "sqrt(", "sin(", "fma(")))
+                    # Multiply by total threads (grid * numthreads)
+                    import re as _re
+                    nt = _re.search(r"numthreads\((\d+),\s*(\d+),\s*(\d+)\)", self.src)
+                    wg_thr = (int(nt.group(1)) * int(nt.group(2)) * int(nt.group(3))) if nt else 1
+                    est_flops = float(elems * wg_thr * n_alu)
+                    est_bytes = float(elems * wg_thr * n_loads * 4)
+                    save_meta_for_spv(self.spv, {"flops": est_flops, "bytes": est_bytes})
+
                 best_spv, best_sg, best_src = optimize_slang_kernel(
                     k_name, self.src, self.spv, gws,
                     lambda spv, sg: self._dispatch_spv(spv, sg, rawbufs, gws, measure=1),
+                    flops=est_flops, bytes_moved=est_bytes,
                 )
                 if best_spv != self.spv or best_sg != self.subgroup_size:
                     self.spv, self.subgroup_size, self.src = best_spv, best_sg, best_src

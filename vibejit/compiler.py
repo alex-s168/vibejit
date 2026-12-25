@@ -5,13 +5,14 @@ Automatically uses a writable cache directory when running from a read-only Nix 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -108,3 +109,22 @@ def lookup_slang_for_spv(spv_bytes: bytes) -> str:
         except OSError:
             pass
     return ""
+
+
+def save_meta_for_spv(spv_bytes: bytes, meta: Dict[str, Any]) -> None:
+    spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
+    try:
+        (SPV_CACHE_DIR / f"by_spv_{spv_hash}.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def lookup_meta_for_spv(spv_bytes: bytes) -> Dict[str, Any]:
+    spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
+    p = SPV_CACHE_DIR / f"by_spv_{spv_hash}.meta.json"
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}

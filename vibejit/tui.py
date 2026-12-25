@@ -18,6 +18,10 @@ _BAR_FILL = "█"
 _BAR_EMPTY = "░"
 _PERSIST_ACTIVE = False
 _ATEXIT_REGISTERED = False
+_SESSION_START: Optional[float] = None
+_SESSION_KERNELS_DONE = 0
+_SESSION_KERNELS_EST = 1
+_SESSION_OPT_TIME = 0.0
 
 
 def _ensure_atexit_newline() -> None:
@@ -72,6 +76,9 @@ class VibeJitTUI:
     """Prints a compact live optimization dashboard to stderr (never pollutes stdout)."""
 
     def __init__(self, kernel_name: str, total_steps: int, budget_limit_usd: float = 3.00, enabled: bool = True) -> None:
+        global _SESSION_START, _SESSION_KERNELS_EST
+        if _SESSION_START is None:
+            _SESSION_START = time.perf_counter()
         self.kernel_name = kernel_name
         self.total_steps = max(1, total_steps)
         self.budget_limit_usd = budget_limit_usd
@@ -86,6 +93,9 @@ class VibeJitTUI:
         self.run_cost_usd: float = 0.0
         self.total_cost_usd: float = 0.0
         self.step = 0
+        # Allow explicit total kernel hint via VIBEJIT_TOTAL_KERNELS, else grow dynamically
+        hint = int(os.environ.get("VIBEJIT_TOTAL_KERNELS", "0") or "0")
+        _SESSION_KERNELS_EST = max(_SESSION_KERNELS_EST, _SESSION_KERNELS_DONE + 1, hint)
 
     def update(
         self,
@@ -115,7 +125,11 @@ class VibeJitTUI:
 
         elapsed = time.perf_counter() - self.t_start
         avg_per_step = elapsed / max(self.step, 1)
-        eta_s = max(0.0, (self.total_steps - self.step) * avg_per_step)
+        cur_rem = max(0.0, (self.total_steps - self.step) * avg_per_step)
+        # Global rolling ETA across all kernels in session
+        avg_k = (_SESSION_OPT_TIME / _SESSION_KERNELS_DONE) if _SESSION_KERNELS_DONE > 0 else max(elapsed, 0.25)
+        rem_kernels = max(0, _SESSION_KERNELS_EST - (_SESSION_KERNELS_DONE + 1))
+        total_eta_s = cur_rem + rem_kernels * avg_k
         pct = min(100, int(round((self.step / self.total_steps) * 100)))
         bar = _fmt_bar(self.step, self.total_steps, width=16)
         spark = _sparkline(self.times_us)
@@ -125,9 +139,9 @@ class VibeJitTUI:
         best_str = f"{self.best_us:6.2f}us" if self.best_us is not None else "   -   "
 
         line = (
-            f"[VIBEJIT] {self.kernel_name:14s} [{bar}] {self.step:2d}/{self.total_steps:<2d} {pct:3d}% "
-            f"ETA {eta_s:4.1f}s | {stage:10s} {t_str} | best {best_str} ({sp:4.2f}x) "
-            f"| spd {spark:<10s} | run ${self.run_cost_usd:.5f} (tot ${self.total_cost_usd:.4f}/${self.budget_limit_usd:.2f})"
+            f"[VIBEJIT] {self.kernel_name:10s} [{bar}] {self.step:2d}/{self.total_steps:<2d} {pct:3d}% "
+            f"k{_SESSION_KERNELS_DONE + 1}/{_SESSION_KERNELS_EST} ETA {total_eta_s:4.1f}s | {stage:8s} {t_str} | best {best_str} ({sp:4.2f}x) "
+            f"| {spark:<6s} | ${self.run_cost_usd:.4f} (${self.total_cost_usd:.3f}/${self.budget_limit_usd:.2f})"
         )
         if note:
             line += f" | {note[:36]}"
@@ -142,6 +156,10 @@ class VibeJitTUI:
         sys.stderr.flush()
 
     def finish(self, winner: str, speedup: float, cache_hit: bool = False) -> None:
+        global _SESSION_KERNELS_DONE, _SESSION_OPT_TIME
+        if not cache_hit:
+            _SESSION_KERNELS_DONE += 1
+            _SESSION_OPT_TIME += time.perf_counter() - self.t_start
         if not self.enabled:
             return
         if cache_hit and os.environ.get("VIBEJIT_VERBOSE", "0") != "1":
