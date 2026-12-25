@@ -6,6 +6,9 @@ Live stderr TUI for VIBEJIT-CL kernel optimization:
 """
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -13,6 +16,34 @@ from typing import Any, Dict, List, Optional
 _BLOCKS = "▁▂▃▄▅▆▇█"
 _BAR_FILL = "█"
 _BAR_EMPTY = "░"
+_PERSIST_ACTIVE = False
+_ATEXIT_REGISTERED = False
+
+
+def _ensure_atexit_newline() -> None:
+    global _ATEXIT_REGISTERED
+    if _ATEXIT_REGISTERED:
+        return
+    _ATEXIT_REGISTERED = True
+
+    def _cleanup() -> None:
+        if _PERSIST_ACTIVE and sys.stderr.isatty():
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+    atexit.register(_cleanup)
+
+
+def _clamp_line(line: str) -> str:
+    """Prevent terminal line-wrapping so persistent stderr updates stay on ONE line."""
+    try:
+        cols = shutil.get_terminal_size((120, 24)).columns
+    except Exception:
+        cols = 120
+    max_w = max(40, cols - 1)
+    if len(line) > max_w:
+        return line[: max_w - 1] + "…"
+    return line
 
 
 def _fmt_bar(done: int, total: int, width: int = 18) -> str:
@@ -102,7 +133,10 @@ class VibeJitTUI:
             line += f" | {note[:36]}"
 
         if self.is_tty:
-            sys.stderr.write(f"\r\x1b[2K{line}")
+            global _PERSIST_ACTIVE
+            _ensure_atexit_newline()
+            _PERSIST_ACTIVE = True
+            sys.stderr.write(f"\r\x1b[2K{_clamp_line(line)}")
         else:
             sys.stderr.write(line + "\n")
         sys.stderr.flush()
@@ -110,14 +144,19 @@ class VibeJitTUI:
     def finish(self, winner: str, speedup: float, cache_hit: bool = False) -> None:
         if not self.enabled:
             return
-        if self.is_tty:
-            sys.stderr.write("\n")
         elapsed = time.perf_counter() - self.t_start
-        tag = "CACHE HIT" if cache_hit else f"DONE in {elapsed:.2f}s"
+        tag = "HIT" if cache_hit else f"DONE {elapsed:.1f}s"
         best_str = f"{self.best_us:.2f}us" if self.best_us is not None else "-"
         spark = _sparkline(self.times_us)
-        sys.stderr.write(
-            f"[VIBEJIT] {self.kernel_name:14s} {tag} | winner={winner} ({best_str}, {speedup:.2f}x) "
-            f"| spd {spark} | run cost ${self.run_cost_usd:.5f} (tot ${self.total_cost_usd:.4f}/${self.budget_limit_usd:.2f})\n"
+        line = (
+            f"[VIBEJIT] {self.kernel_name:12s} {tag} | {winner} ({best_str}, {speedup:.2f}x) "
+            f"| spd {spark} | run ${self.run_cost_usd:.5f} (tot ${self.total_cost_usd:.4f}/${self.budget_limit_usd:.2f})"
         )
+        if self.is_tty and os.environ.get("VIBEJIT_TUI_NEWLINE", "0") != "1":
+            global _PERSIST_ACTIVE
+            _ensure_atexit_newline()
+            _PERSIST_ACTIVE = True
+            sys.stderr.write(f"\r\x1b[2K{_clamp_line(line)}")
+        else:
+            sys.stderr.write(("\n" if self.is_tty else "") + line + "\n")
         sys.stderr.flush()
