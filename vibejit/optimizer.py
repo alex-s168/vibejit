@@ -50,9 +50,10 @@ def print_config_banner() -> None:
         agent_s = f"on ({ALLOWED_MODEL.split('/')[-1]}, key={key_s}, ${spent:.2f}/${BUDGET_USD:.2f})"
     else:
         agent_s = "off"
+    q_s = f"compute(qf={hw.queue_family})" if hw.queue_is_compute_only else f"gfx+compute(qf={hw.queue_family})"
     sys.stderr.write(
         f"[VIBEJIT] {hw.device_name} ({hw.template_name}) | "
-        f"coopmat={cm_s} | megakernels=auto | "
+        f"queue={q_s} | coopmat={cm_s} | megakernels=auto | "
         f"cache={cstats['cached_kernels']}k+{cstats['cached_megakernels']}m | "
         f"agent={agent_s}\n"
     )

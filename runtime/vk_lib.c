@@ -33,6 +33,7 @@ typedef struct {
     VkDevice dev;
     VkQueue queue;
     uint32_t qf;
+    int qf_is_compute_only;
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;        /* sync / measured single dispatch */
     VkCommandBuffer batch_cmd;  /* async batched compute dispatches */
@@ -127,7 +128,8 @@ int vj_init(void) {
     for (uint32_t i = 0; i < cnt; i++) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pds[i], &p);
-        int score = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 100 : 0) + (p.vendorID == 0x8086 ? 50 : 0);
+        int score = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 100
+                   : (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 50 : 10));
         if (score > best) { best = score; g_ctx.pd = pds[i]; }
     }
     free(pds);
@@ -189,9 +191,39 @@ int vj_init(void) {
     vkGetPhysicalDeviceQueueFamilyProperties(g_ctx.pd, &qfc, NULL);
     VkQueueFamilyProperties* qfs = (VkQueueFamilyProperties*)malloc(qfc * sizeof(*qfs));
     vkGetPhysicalDeviceQueueFamilyProperties(g_ctx.pd, &qfc, qfs);
+    /* Prefer dedicated async compute queue (COMPUTE without GRAPHICS, e.g. CCS / ACE),
+     * with timestamp support so GPU profiling stays accurate without contending with the render queue! */
     g_ctx.qf = 0;
+    g_ctx.qf_is_compute_only = 0;
+    int found_qf = 0;
     for (uint32_t i = 0; i < qfc; i++) {
-        if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { g_ctx.qf = i; break; }
+        VkQueueFlags fl = qfs[i].queueFlags;
+        if ((fl & VK_QUEUE_COMPUTE_BIT) && !(fl & VK_QUEUE_GRAPHICS_BIT) && qfs[i].timestampValidBits > 0) {
+            g_ctx.qf = i;
+            g_ctx.qf_is_compute_only = 1;
+            found_qf = 1;
+            break;
+        }
+    }
+    if (!found_qf) {
+        for (uint32_t i = 0; i < qfc; i++) {
+            VkQueueFlags fl = qfs[i].queueFlags;
+            if ((fl & VK_QUEUE_COMPUTE_BIT) && !(fl & VK_QUEUE_GRAPHICS_BIT)) {
+                g_ctx.qf = i;
+                g_ctx.qf_is_compute_only = 1;
+                found_qf = 1;
+                break;
+            }
+        }
+    }
+    if (!found_qf) {
+        for (uint32_t i = 0; i < qfc; i++) {
+            if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                g_ctx.qf = i;
+                g_ctx.qf_is_compute_only = 0;
+                break;
+            }
+        }
     }
     free(qfs);
 
@@ -325,6 +357,8 @@ int vj_has_fp16(void) {
 uint32_t vj_coop_m(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.coop_m; }
 uint32_t vj_coop_n(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.coop_n; }
 uint32_t vj_coop_k(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.coop_k; }
+uint32_t vj_queue_family(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.qf; }
+int vj_queue_is_compute_only(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.qf_is_compute_only; }
 
 void* vj_alloc(uint64_t size) {
     if (!g_ctx.ready && vj_init() != 0) return NULL;

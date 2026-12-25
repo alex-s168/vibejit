@@ -42,6 +42,8 @@ class HWProfile:
     coop_n: int = 0
     coop_k: int = 0
     coop_subgroup_size: int = 16
+    queue_family: int = 0
+    queue_is_compute_only: bool = False
     max_persistent_wgs: int = 16
     subgroup_candidates: List[int] = field(default_factory=lambda: [32])
     template_files: List[Path] = field(default_factory=list)
@@ -123,6 +125,8 @@ def probe_hardware(lib: Optional[ctypes.CDLL] = None) -> HWProfile:
     has_cm = False
     has_f16 = False
     cm_m = cm_n = cm_k = 0
+    qf = 0
+    qf_compute_only = False
 
     if lib is not None:
         try:
@@ -142,11 +146,13 @@ def probe_hardware(lib: Optional[ctypes.CDLL] = None) -> HWProfile:
             ("vj_coop_m", "cm_m"),
             ("vj_coop_n", "cm_n"),
             ("vj_coop_k", "cm_k"),
+            ("vj_queue_family", "qf"),
+            ("vj_queue_is_compute_only", "qf_compute_only"),
         ):
             if hasattr(lib, attr):
                 try:
                     fn = getattr(lib, attr)
-                    fn.restype = ctypes.c_uint32 if attr in ("vj_vendor_id", "vj_max_shared_mem", "vj_max_wg_invocations", "vj_subgroup_size", "vj_coop_m", "vj_coop_n", "vj_coop_k") else ctypes.c_int
+                    fn.restype = ctypes.c_uint32 if attr in ("vj_vendor_id", "vj_max_shared_mem", "vj_max_wg_invocations", "vj_subgroup_size", "vj_coop_m", "vj_coop_n", "vj_coop_k", "vj_queue_family") else ctypes.c_int
                     val = int(fn())
                     if setter == "vendor_id": vendor_id = val
                     elif setter == "max_slm" and val > 0: max_slm = val
@@ -158,6 +164,8 @@ def probe_hardware(lib: Optional[ctypes.CDLL] = None) -> HWProfile:
                     elif setter == "cm_m": cm_m = val
                     elif setter == "cm_n": cm_n = val
                     elif setter == "cm_k": cm_k = val
+                    elif setter == "qf": qf = val
+                    elif setter == "qf_compute_only": qf_compute_only = bool(val)
                 except Exception:
                     pass
 
@@ -185,6 +193,8 @@ def probe_hardware(lib: Optional[ctypes.CDLL] = None) -> HWProfile:
         coop_n=cm_n,
         coop_k=cm_k,
         coop_subgroup_size=coop_sg,
+        queue_family=qf,
+        queue_is_compute_only=qf_compute_only,
         max_persistent_wgs=max(1, max_persist),
         subgroup_candidates=sg_cands,
         template_files=tpl_files,
