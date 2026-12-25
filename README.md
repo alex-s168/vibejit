@@ -60,6 +60,7 @@ if is_vibejit_enabled():
 
 ```bash
 export OPENROUTER_API_KEY="sk-or-v1-..."   # required when VIBEJIT_AGENT=1
+export VIBEJIT_BUDGET_USD=1.00             # spend cap in USD (default: 1.00)
 export DEV=VIBEJIT-CL                      # enable vibejit instead of BEAM
 export BEAM=1                              # triggers tinygrad's beam_search() hook
 export VIBEJIT_AUTO=1                      # fast workgroup/schedule sweep (default: 1)

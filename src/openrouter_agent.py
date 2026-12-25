@@ -20,7 +20,7 @@ from ir import LoopNestSchedule, LoopStackKernel
 from roofline import PerfMetrics, XE2_SPECS
 
 ALLOWED_MODEL = "deepseek/deepseek-v4.1-flash-1214"
-HARD_BUDGET_USD = 3.00
+HARD_BUDGET_USD = float(os.environ.get("VIBEJIT_BUDGET_USD", "1.00"))
 PRICE_PROMPT_PER_TOK = 0.000000053       # $0.053 / 1M prompt tokens
 PRICE_COMPLETION_PER_TOK = 0.000000318   # $0.318 / 1M completion tokens
 PRICE_CACHE_READ_PER_TOK = 0.000000002   # $0.002 / 1M cache read tokens
