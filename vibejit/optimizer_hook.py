@@ -425,16 +425,23 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
     if not (base_us < float("inf")):
         return k
 
+    use_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
+    min_agent_us = float(os.environ.get("VIBEJIT_MIN_US", "15.0"))
+    run_agent_here = use_agent and base_us >= min_agent_us
+    agent_rounds = int(os.environ.get("VIBEJIT_AGENT_ROUNDS", "1")) if run_agent_here else 0
+
     # Gather LoopNest/tinygrad optimization actions (LOCAL, UPCAST, UNROLL, GROUP, TC...)
     try:
         actions = list(tg_search.get_kernel_actions(k, include_0=False).items())
     except Exception:
         actions = []
-    max_cands = max(1, min(len(actions), int(os.environ.get("VIBEJIT_MAX_CANDS", str(max(8, amt * 4))))))
+    # In agent mode, keep the blind sweep tiny (default 3) so the LLM drives optimization fast!
+    default_cands = 3 if run_agent_here else max(6, amt * 3)
+    if os.environ.get("VIBEJIT_AUTO", "1") == "0":
+        default_cands = 0
+    max_cands = max(0, min(len(actions), int(os.environ.get("VIBEJIT_MAX_CANDS", str(default_cands)))))
     actions = actions[:max_cands]
 
-    use_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
-    agent_rounds = int(os.environ.get("VIBEJIT_AGENT_ROUNDS", "2")) if use_agent else 0
     tui = VibeJitTUI(name, 1 + len(actions) + agent_rounds, HARD_BUDGET_USD, enabled=tui_enabled)
     tui.total_cost_usd = load_budget().get("spent_usd", 0.0)
     tui.update("base", True, base_us)
@@ -455,8 +462,8 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
             cand_prg, _ = comp
             tms = tg_search._time_program(
                 cand_prg, var_vals, rawbufs_alloc,
-                early_stop=(best_us / 1e6) * 2.5,
-                allow_test_size=allow_test_size, cnt=3,
+                early_stop=(best_us / 1e6) * 1.8,
+                allow_test_size=allow_test_size, cnt=2,
             )
             t_us = min(tms) * 1e6
             ok = t_us < float("inf")
@@ -477,7 +484,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
             winner = f"opt{act_id}"
 
     # Stage B: Expert-guided DeepSeek V4.1 Flash 1214 multi-step LoopNest schedule search!
-    if use_agent and agent_rounds > 0:
+    if run_agent_here and agent_rounds > 0:
         tricks = _load_tricks_doc()
         sys_prompt = (
             "You are an expert GPU compiler engineer guiding **tinygrad** `Scheduler` optimizations "
@@ -533,8 +540,8 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
                     c_prg, _ = comp
                     tms = tg_search._time_program(
                         c_prg, var_vals, rawbufs_alloc,
-                        early_stop=(round_best_us / 1e6) * 2.5,
-                        allow_test_size=allow_test_size, cnt=3,
+                        early_stop=(round_best_us / 1e6) * 1.8,
+                        allow_test_size=allow_test_size, cnt=2,
                     )
                     t_us = min(tms) * 1e6
                     if t_us < round_best_us:
