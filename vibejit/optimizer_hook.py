@@ -286,8 +286,9 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
     """
     var_vals = var_vals or {}
     cache = VibeJitCache()
-    name = getattr(getattr(k, "ast", None), "arg", None)
-    name = str(name) if name else getattr(k, "name", "tg_kernel")
+    ast_arg = getattr(getattr(k, "ast", None), "arg", None)
+    name = getattr(ast_arg, "name", None) or getattr(k, "name", None) or "tg_kernel"
+    name = str(name)
     tui_enabled = os.environ.get("VIBEJIT_TUI", "1") != "0"
 
     try:
@@ -322,7 +323,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
 
     try:
         rawbufs_alloc = tg_search._ensure_buffer_alloc(rawbufs)
-        base_comp = tg_search._try_compile((0, k))
+        base_comp = tg_search._try_compile(k)
     except Exception as e:
         if tui_enabled:
             t = VibeJitTUI(name, 1, HARD_BUDGET_USD, enabled=True)
@@ -365,7 +366,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
 
     for idx, (act_id, cand_sched) in enumerate(actions):
         try:
-            comp = tg_search._try_compile((idx + 1, cand_sched))
+            comp = tg_search._try_compile(cand_sched)
             if comp is None:
                 trials.append({"stage": f"opt{act_id}", "ok": False, "error": "compile failed"})
                 tui.update(f"opt{act_id}", False, None, note="compile fail")
