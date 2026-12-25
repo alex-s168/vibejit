@@ -3,12 +3,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CACHE_DIR = ROOT / "state" / "vibejit_cache"
+
+
+def _default_cache_dir() -> Path:
+    if os.environ.get("VIBEJIT_CACHE_DIR"):
+        return Path(os.environ["VIBEJIT_CACHE_DIR"])
+    candidate = ROOT / "state" / "vibejit_cache"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        return candidate
+    except OSError:
+        return Path.cwd() / ".vibejit" / "cache"
+
+
+DEFAULT_CACHE_DIR = _default_cache_dir()
 
 
 def kernel_fingerprint(

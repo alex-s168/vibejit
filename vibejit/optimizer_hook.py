@@ -22,7 +22,22 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
-RESULTS_DIR = ROOT / "results"
+def _writable_results_dir() -> Path:
+    if os.environ.get("VIBEJIT_RESULTS_DIR"):
+        return Path(os.environ["VIBEJIT_RESULTS_DIR"])
+    candidate = ROOT / "results"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        # Verify writability (Nix store dirs exist but are read-only!)
+        test_p = candidate / ".write_check"
+        test_p.touch()
+        test_p.unlink()
+        return candidate
+    except OSError:
+        return Path.cwd() / ".vibejit" / "results"
+
+
+RESULTS_DIR = _writable_results_dir()
 VIEWER_LAUNCHER = ROOT / "viewer" / "run.sh"
 _VIEWER_PROC: Optional[subprocess.Popen] = None
 

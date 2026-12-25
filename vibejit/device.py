@@ -19,7 +19,7 @@ def is_vibejit_enabled() -> bool:
 def register_vibejit_device() -> bool:
     """
     Register `VIBEJIT-CL` as a tinygrad Device if tinygrad is installed in the Python environment.
-    Returns True if registered successfully, False if tinygrad is not installed yet.
+    Works with modern tinygrad `_Device.get_class` and read-only Nix store installs.
     """
     try:
         from tinygrad.device import Device
@@ -27,12 +27,20 @@ def register_vibejit_device() -> bool:
     except ImportError:
         return False
 
-    class VibeJitCLDevice(CLDevice):
-        """OpenCL-backed Intel Xe2 device using LoopNest-Xe2's incremental optimizer instead of BEAM."""
-        pass
+    dev_cls = type(Device)
+    if "VIBEJIT-CL" not in getattr(Device, "_devices", []):
+        Device._devices.append("VIBEJIT-CL")
 
-    # Hook tinygrad Device registry dynamically for `DEV=VIBEJIT-CL`
-    Device._Device__devices["VIBEJIT-CL"] = VibeJitCLDevice  # type: ignore[attr-defined]
-    if is_vibejit_enabled():
-        Device.DEFAULT = "VIBEJIT-CL"
+    if not getattr(dev_cls, "_vibejit_patched", False):
+        orig_get_class = dev_cls.get_class.__wrapped__ if hasattr(dev_cls.get_class, "__wrapped__") else dev_cls.get_class
+
+        def _vibejit_get_class(self: Any, ix: str):
+            base = ix.split(":", 1)[0].upper()
+            if base == "VIBEJIT-CL":
+                return CLDevice
+            return orig_get_class(self, ix)
+
+        dev_cls.get_class = _vibejit_get_class  # type: ignore[method-assign]
+        dev_cls._vibejit_patched = True  # type: ignore[attr-defined]
+
     return True

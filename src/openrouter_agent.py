@@ -26,9 +26,22 @@ PRICE_COMPLETION_PER_TOK = 0.000000318   # $0.318 / 1M completion tokens
 PRICE_CACHE_READ_PER_TOK = 0.000000002   # $0.002 / 1M cache read tokens
 
 ROOT = Path(__file__).resolve().parent.parent
-BUDGET_FILE = ROOT / "state" / "budget.json"
 ENV_FILE = ROOT / ".env"
 TRICKS_DOC = ROOT / "docs" / "xe2_b580_tricks.md"
+
+
+def _writable_budget_file() -> Path:
+    if os.environ.get("VIBEJIT_STATE_DIR"):
+        return Path(os.environ["VIBEJIT_STATE_DIR"]) / "budget.json"
+    candidate = ROOT / "state" / "budget.json"
+    try:
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        return candidate
+    except OSError:
+        return Path.cwd() / ".vibejit" / "budget.json"
+
+
+BUDGET_FILE = _writable_budget_file()
 
 
 def _load_tricks_doc() -> str:
