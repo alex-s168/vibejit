@@ -36,12 +36,16 @@ Add `vibejit` as a flake input and include it in your `devShell` (or `PYTHONPATH
 }
 ```
 
-Then in your tinygrad fork's `beam_search()` (see [vibejit/README.md](vibejit/README.md)):
+Then drop this zero-fork monkey-patch at the top of your script (no tinygrad fork needed):
 
 ```python
-from vibejit import is_vibejit_enabled, vibejit_beam_replacement
+import tinygrad.codegen.opt.search as tg_search
+from vibejit import is_vibejit_enabled, register_vibejit_device, vibejit_beam_replacement
+
 if is_vibejit_enabled():
-    return vibejit_beam_replacement(k, rawbufs, amt, allow_test_size, disable_cache)
+    register_vibejit_device()
+    tg_search.beam_search = lambda s, rawbufs, var_vals, amt, allow_test_size=True, disable_cache=0: \
+        vibejit_beam_replacement(s, rawbufs, amt, allow_test_size, disable_cache)
 ```
 
 ---
@@ -51,6 +55,7 @@ if is_vibejit_enabled():
 ```bash
 export OPENROUTER_API_KEY="sk-or-v1-..."   # required when VIBEJIT_AGENT=1
 export DEV=VIBEJIT-CL                      # enable vibejit instead of BEAM
+export BEAM=1                              # triggers tinygrad's beam_search() hook
 export VIBEJIT_AUTO=1                      # fast workgroup/schedule sweep (default: 1)
 export VIBEJIT_AGENT=1                     # incremental LLM rewrites (default: 0)
 export VIBEJIT_TUI=1                       # stderr progress bar, sparkline, cost (default: 1)
