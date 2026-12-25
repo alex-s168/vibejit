@@ -278,32 +278,140 @@ def vibejit_optimize_program(
     return entry
 
 
-def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_size: bool = True, disable_cache: bool = False) -> Any:
+def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_size: bool = True, disable_cache: bool = False, var_vals: Optional[Dict[str, int]] = None) -> Any:
     """
     Signature-compatible drop-in replacement for `tinygrad.codegen.opt.search.beam_search`!
-    Wire this in your tinygrad fork when `DEV=VIBEJIT-CL` is active.
+    Uses modern tinygrad's `_try_compile`, `_time_program`, and `get_kernel_actions` directly
+    on the Intel Arc B580 with SHA-256 caching + live stderr TUI + Rust egui viewer export.
     """
-    name = getattr(k, "name", "tg_kernel")
+    var_vals = var_vals or {}
     cache = VibeJitCache()
-    # Extract lowered source from tinygrad kernel object (supports both old/new tinygrad forks)
-    prg = k.to_program() if hasattr(k, "to_program") else k
-    src = getattr(prg, "src", "")
-    gws = tuple(getattr(prg, "global_size", (1, 1, 1)) or (1, 1, 1))
-    lws = tuple(getattr(prg, "local_size", None)) if getattr(prg, "local_size", None) else None
+    name = getattr(getattr(k, "ast", None), "arg", None)
+    name = str(name) if name else getattr(k, "name", "tg_kernel")
+    tui_enabled = os.environ.get("VIBEJIT_TUI", "1") != "0"
 
-    if not disable_cache and src:
-        hit = cache.get(kernel_fingerprint(src, gws, lws, name=name))
-        if hit:
-            return k  # Already cached & optimized!
+    try:
+        from tinygrad.codegen.opt import search as tg_search
+    except Exception:
+        return k
 
-    def _bench(_cand_src: str, _gws: Tuple[int, ...], _lws: Optional[Tuple[int, ...]]) -> Tuple[bool, float, str]:
+    # Fast cache check keyed by AST
+    ast_key = str(getattr(getattr(k, "ast", None), "key", "")) or name
+    key = kernel_fingerprint(ast_key, (amt,), None, name=name)
+    maybe_launch_viewer()
+
+    if not disable_cache:
+        hit = cache.get(key)
+        if hit and hit.get("ok"):
+            if tui_enabled:
+                b = load_budget()
+                t = VibeJitTUI(name, 1, HARD_BUDGET_USD, enabled=True)
+                t.best_us = hit.get("best_us")
+                t.total_cost_usd = b.get("spent_usd", 0.0)
+                t.finish(hit.get("winner", "cache"), hit.get("speedup", 1.0), cache_hit=True)
+            # Re-apply cached opt actions if available
+            try:
+                ret = k.copy()
+                for opt_idx in hit.get("opt_indices", []):
+                    acts = list(tg_search.get_kernel_actions(ret, include_0=False).values())
+                    if 0 <= opt_idx < len(acts):
+                        ret = acts[opt_idx]
+                return ret
+            except Exception:
+                return k
+
+    try:
+        rawbufs_alloc = tg_search._ensure_buffer_alloc(rawbufs)
+        base_comp = tg_search._try_compile((0, k))
+    except Exception as e:
+        if tui_enabled:
+            t = VibeJitTUI(name, 1, HARD_BUDGET_USD, enabled=True)
+            t.update("base", False, None, note=str(e)[:36])
+        return k
+
+    if base_comp is None:
+        return k
+
+    base_prg, _ = base_comp
+    try:
+        base_tms = tg_search._time_program(base_prg, var_vals, rawbufs_alloc, allow_test_size=allow_test_size, cnt=3)
+        base_us = min(base_tms) * 1e6
+    except Exception as e:
+        if tui_enabled:
+            t = VibeJitTUI(name, 1, HARD_BUDGET_USD, enabled=True)
+            t.update("base", False, None, note=str(e)[:36])
+        return k
+
+    if not (base_us < float("inf")):
+        return k
+
+    # Gather LoopNest/tinygrad optimization actions (LOCAL, UPCAST, UNROLL, GROUP, TC...)
+    try:
+        actions = list(tg_search.get_kernel_actions(k, include_0=False).items())
+    except Exception:
+        actions = []
+    max_cands = max(1, min(len(actions), int(os.environ.get("VIBEJIT_MAX_CANDS", str(max(8, amt * 4))))))
+    actions = actions[:max_cands]
+
+    tui = VibeJitTUI(name, 1 + len(actions), HARD_BUDGET_USD, enabled=tui_enabled)
+    tui.total_cost_usd = load_budget().get("spent_usd", 0.0)
+    tui.update("base", True, base_us)
+
+    best_sched = k
+    best_us = base_us
+    best_idx: Optional[int] = None
+    winner = "base"
+    trials: List[Dict[str, Any]] = [{"stage": "base", "time_us": round(base_us, 3), "ok": True}]
+
+    for idx, (act_id, cand_sched) in enumerate(actions):
         try:
-            from tinygrad.engine.realize import CompiledRunner
-            r = CompiledRunner(prg)
-            dt = r(rawbufs, wait=True)
-            return True, float(dt) * 1e6, ""
+            comp = tg_search._try_compile((idx + 1, cand_sched))
+            if comp is None:
+                trials.append({"stage": f"opt{act_id}", "ok": False, "error": "compile failed"})
+                tui.update(f"opt{act_id}", False, None, note="compile fail")
+                continue
+            cand_prg, _ = comp
+            tms = tg_search._time_program(
+                cand_prg, var_vals, rawbufs_alloc,
+                early_stop=(best_us / 1e6) * 2.5,
+                allow_test_size=allow_test_size, cnt=3,
+            )
+            t_us = min(tms) * 1e6
+            ok = t_us < float("inf")
         except Exception as e:
-            return False, 0.0, str(e)
+            t_us = float("inf")
+            ok = False
+            trials.append({"stage": f"opt{act_id}", "ok": False, "error": str(e)[:100]})
+            tui.update(f"opt{act_id}", False, None, note=str(e)[:28])
+            continue
 
-    vibejit_optimize_program(name, src, gws, lws, _bench, cache=cache)
-    return k
+        is_best = ok and t_us < best_us
+        trials.append({"stage": f"opt{act_id}", "ok": ok, "time_us": round(t_us, 3) if ok else None})
+        tui.update(f"opt{act_id}", ok, t_us if ok else None, note="*BEST*" if is_best else "")
+        if is_best:
+            best_us = t_us
+            best_sched = cand_sched
+            best_idx = idx
+            winner = f"opt{act_id}"
+
+    speedup = round(base_us / max(best_us, 1e-6), 3)
+    tui.finish(winner, speedup, cache_hit=False)
+
+    entry = {
+        "ok": True,
+        "name": name,
+        "key": key,
+        "cache_hit": False,
+        "base_us": round(base_us, 3),
+        "best_us": round(best_us, 3),
+        "speedup": speedup,
+        "winner": winner,
+        "opt_indices": [best_idx] if best_idx is not None else [],
+        "best_gws": [],
+        "best_lws": None,
+        "best_src": "",
+        "trials": trials,
+    }
+    cache.put(key, entry)
+    _export_live_result(name, entry)
+    return best_sched

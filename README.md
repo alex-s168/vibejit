@@ -45,7 +45,7 @@ from vibejit import is_vibejit_enabled, register_vibejit_device, vibejit_beam_re
 if is_vibejit_enabled():
     register_vibejit_device()
     tg_search.beam_search = lambda s, rawbufs, var_vals, amt, allow_test_size=True, disable_cache=0: \
-        vibejit_beam_replacement(s, rawbufs, amt, allow_test_size, disable_cache)
+        vibejit_beam_replacement(s, rawbufs, amt, allow_test_size, disable_cache, var_vals=var_vals)
 ```
 
 ---
