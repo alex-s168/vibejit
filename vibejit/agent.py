@@ -178,6 +178,14 @@ def extract_shader_or_patch(base_src: str, text: str) -> Tuple[Optional[str], st
         if idx != -1 and end > idx:
             return text[idx : end + 1].strip() + "\n", "slang", "bare"
 
+    # 4. Unclosed/truncated fenced shader fallback (so fast repair pass can finish the last lines!)
+    m_trunc = re.search(r"```(glsl|comp|slang)?\s*\n((?:#version |.*\[\[vk::binding).*)", text, flags=re.DOTALL)
+    if m_trunc:
+        body = m_trunc.group(2).strip()
+        if "void main" in body or "layout(" in body or "[[vk::binding" in body:
+            lang = "glsl" if ("#version " in body or (m_trunc.group(1) or "").lower() in ("glsl", "comp")) else "slang"
+            return body + "\n", lang, "truncated"
+
     return None, "slang", "none"
 
 
@@ -381,12 +389,67 @@ def propose_kernel_rewrite(
         f"```{src_lang}\n{shown_curr}\n```\n"
         "Derive the exact index formula from the CLEAN MATHEMATICAL REFERENCE and emit ```json``` + a MUCH FASTER, compact, verified ```glsl``` or ```slang``` shader!"
     )
+    base_msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}]
     text, meta = call_agent(
-        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+        base_msgs,
         temperature=0.25,
         max_tokens=32768,
         reasoning=True,
     )
+    cand_src, lang, mode = extract_shader_or_patch(slang_src, text)
+
+    # Automatic retry on parse fail (up to 2 fast non-reasoning retries):
+    # If reasoning ran out of tokens or forgot the code fence, feed its own reasoning tail back
+    # so we harvest the derived algorithm directly into a complete ```json``` + ```glsl``` shader!
+    total_cost = float(meta["cost_usd"])
+    total_spent = float(meta["total_spent_usd"])
+    for retry_idx in range(2):
+        if cand_src is not None:
+            break
+        tail = text[-6000:].strip() if text else ""
+        if tail:
+            retry_msgs = base_msgs + [
+                {"role": "assistant", "content": tail},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous output ended before emitting a complete fenced compute shader. "
+                        "Using the exact derivation above, IMMEDIATELY output ONLY:\n"
+                        "1. The ```json``` block (`hypothesis`, `subgroup_size`, `grid`)\n"
+                        "2. The COMPLETE, compilable ```glsl``` (or ```slang```) compute shader.\n"
+                        "No prose or explanation."
+                    ),
+                },
+            ]
+        else:
+            retry_msgs = base_msgs + [
+                {
+                    "role": "user",
+                    "content": (
+                        "Retry: output ONLY a ```json``` block (`hypothesis`, `subgroup_size`, `grid`) "
+                        "followed by the COMPLETE ```glsl``` (or ```slang```) compute shader."
+                    ),
+                },
+            ]
+        try:
+            r_text, r_meta = call_agent(
+                retry_msgs,
+                temperature=0.15,
+                max_tokens=8192,
+                reasoning=False,
+            )
+            total_cost += float(r_meta["cost_usd"])
+            total_spent = float(r_meta["total_spent_usd"])
+            r_src, r_lang, r_mode = extract_shader_or_patch(slang_src, r_text)
+            if r_src is not None:
+                text, cand_src, lang, mode = r_text, r_src, r_lang, f"{r_mode}+retry{retry_idx+1}"
+                break
+            if r_text:
+                text = r_text
+        except Exception:
+            break
+
+    meta = {"cost_usd": round(total_cost, 8), "total_spent_usd": total_spent}
     obj = extract_json(text) or {}
     hyp = str(obj.get("hypothesis", ""))[:220]
     cand_sg = int(obj.get("subgroup_size") or ir.schedule.subgroup_size)
@@ -403,7 +466,6 @@ def propose_kernel_rewrite(
                 cand_grid = (gx, gy, gz)
         except Exception:
             cand_grid = None
-    cand_src, lang, mode = extract_shader_or_patch(slang_src, text)
     return cand_src, lang, cand_sg, cand_grid, hyp, meta, mode
 
 
@@ -483,12 +545,39 @@ def propose_megakernel_fusion(
         f"Current megakernel Slang source:\n```slang\n{mega_src[:12000]}\n```\n"
         "Fuse stages across barriers into SLM/registers and emit ```json``` + ```slang``` or ```glsl```!"
     )
+    base_msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}]
     text, meta = call_agent(
-        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+        base_msgs,
         temperature=0.25,
         max_tokens=32768,
         reasoning=True,
     )
+    cand_src, lang, _mode = extract_shader_or_patch(mega_src, text)
+    total_cost = float(meta["cost_usd"])
+    total_spent = float(meta["total_spent_usd"])
+    for _ in range(2):
+        if cand_src is not None:
+            break
+        tail = text[-6000:].strip() if text else ""
+        retry_msgs = base_msgs + ([{"role": "assistant", "content": tail}] if tail else []) + [{
+            "role": "user",
+            "content": (
+                "Output ONLY the ```json``` block (`hypothesis`, `subgroup_size`, `grid`) "
+                "and the COMPLETE ```glsl``` or ```slang``` megakernel shader implementing your derivation above."
+            ),
+        }]
+        try:
+            r_text, r_meta = call_agent(retry_msgs, temperature=0.15, max_tokens=8192, reasoning=False)
+            total_cost += float(r_meta["cost_usd"])
+            total_spent = float(r_meta["total_spent_usd"])
+            r_src, r_lang, _ = extract_shader_or_patch(mega_src, r_text)
+            if r_src is not None:
+                text, cand_src, lang = r_text, r_src, r_lang
+                break
+        except Exception:
+            break
+
+    meta = {"cost_usd": round(total_cost, 8), "total_spent_usd": total_spent}
     obj = extract_json(text) or {}
     hyp = str(obj.get("hypothesis", ""))[:220]
     cand_sg = int(obj.get("subgroup_size") or hw.default_subgroup_size)
@@ -505,5 +594,4 @@ def propose_megakernel_fusion(
                 cand_grid = (gx, gy, gz)
         except Exception:
             cand_grid = None
-    cand_src, lang, _mode = extract_shader_or_patch(mega_src, text)
     return cand_src, lang, cand_sg, cand_grid, hyp, meta

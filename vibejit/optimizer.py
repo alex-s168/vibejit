@@ -423,7 +423,7 @@ def optimize_hot_kernel(
                         base_us=base_us,
                         best_us=best_us,
                         round_idx=r,
-                        total_rounds=planned_agent,
+                        total_rounds=next_total_rounds,
                         prev_feedback="\n".join(feedback_log[-4:]),
                         has_glslc=has_glslc,
                         clean_ref_src=clean_ref_src,
