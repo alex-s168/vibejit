@@ -164,18 +164,20 @@ def extract_shader_or_patch(base_src: str, text: str) -> Tuple[Optional[str], st
     if best_block is not None:
         return best_block[0], best_block[1], "full"
 
-    # 3. Bare shader fallback
+    # 3. Bare shader fallback (closing `}` MUST come after `void main`!)
     if "#version " in text and "void main" in text:
         idx = text.find("#version ")
+        m_idx = text.find("void main", idx)
         end = text.rfind("}")
-        if idx != -1 and end > idx:
+        if idx != -1 and m_idx != -1 and end > m_idx:
             return text[idx : end + 1].strip() + "\n", "glsl", "bare"
     if "[[vk::binding" in text and "void main" in text:
         idx = text.find("static const float INFINITY")
         if idx == -1:
             idx = text.find("[[vk::binding")
+        m_idx = text.find("void main", idx)
         end = text.rfind("}")
-        if idx != -1 and end > idx:
+        if idx != -1 and m_idx != -1 and end > m_idx:
             return text[idx : end + 1].strip() + "\n", "slang", "bare"
 
     # 4. Unclosed/truncated fenced shader fallback (so fast repair pass can finish the last lines!)
