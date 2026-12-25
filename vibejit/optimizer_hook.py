@@ -100,18 +100,35 @@ def _export_live_result(name: str, entry: Dict[str, Any]) -> None:
     """Persist live VIBEJIT-CL trials to results/ so the Rust egui viewer renders them."""
     try:
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        flops = float(entry.get("flops") or 0.0)
+        bytes_moved = float(entry.get("bytes_moved") or 0.0)
+
+        def _calc_perf(time_us: Optional[float]) -> Tuple[float, float, float]:
+            if not time_us or time_us <= 0.0:
+                return 0.0, 0.0, 0.0
+            sec = time_us * 1e-6
+            gbs = (bytes_moved / sec) / 1e9 if bytes_moved > 0 else 0.0
+            gflops = (flops / sec) / 1e9 if flops > 0 else 0.0
+            # Intel Arc B580 (Xe2): 456 GB/s peak GDDR6, ~12.6 TFLOPS FP32 vector peak
+            sol_mem = (gbs / 456.0) * 100.0 if bytes_moved > 0 else 0.0
+            sol_cmp = (gflops / 12600.0) * 100.0 if flops > 0 else 0.0
+            return round(gbs, 2), round(gflops, 2), round(max(sol_mem, sol_cmp), 2)
+
+        b_gbs, b_gf, b_sol = _calc_perf(entry.get("best_us"))
         out = {
             "kernel": f"vibejit_{name}",
             "category": "tinygrad",
+            "flops": flops,
+            "bytes_moved": bytes_moved,
             "params": {"gws": entry.get("best_gws"), "lws": entry.get("best_lws")},
             "baseline": {"time_us": entry.get("base_us"), "verified": True},
             "best_auto": {"time_us": entry.get("best_us"), "schedule": {"custom_glsl": entry.get("best_src")}},
             "best": {
                 "stage": entry.get("winner", "base"),
                 "time_us": entry.get("best_us"),
-                "gb_s": 0.0,
-                "gflops": 0.0,
-                "sol_pct": 0.0,
+                "gb_s": b_gbs,
+                "gflops": b_gf,
+                "sol_pct": b_sol,
                 "glsl": entry.get("best_src"),
                 "schedule": {"workgroup_size": entry.get("best_lws") or [1, 1, 1]},
             },
@@ -122,6 +139,9 @@ def _export_live_result(name: str, entry: Dict[str, Any]) -> None:
                     "ok": t.get("ok", False),
                     "verified": t.get("ok", False),
                     "time_us": t.get("time_us"),
+                    "gb_s": _calc_perf(t.get("time_us"))[0],
+                    "gflops": _calc_perf(t.get("time_us"))[1],
+                    "sol_pct": _calc_perf(t.get("time_us"))[2],
                     "error": t.get("error", ""),
                     "rationale": t.get("stage", ""),
                 }
@@ -134,6 +154,9 @@ def _export_live_result(name: str, entry: Dict[str, Any]) -> None:
                     "ok": t.get("ok", False),
                     "verified": t.get("ok", False),
                     "time_us": t.get("time_us"),
+                    "gb_s": _calc_perf(t.get("time_us"))[0],
+                    "gflops": _calc_perf(t.get("time_us"))[1],
+                    "sol_pct": _calc_perf(t.get("time_us"))[2],
                     "error": t.get("error", ""),
                     "hypothesis": t.get("hypothesis", ""),
                     "cost_usd": t.get("cost_usd", 0.0),
@@ -187,6 +210,8 @@ def vibejit_optimize_program(
     bench_fn(candidate_src, gws, lws) -> (ok_and_verified, time_us, error_msg)
     """
     cache = cache or VibeJitCache()
+    k_flops = 0.0
+    k_bytes = 0.0
     _print_config_banner()
     maybe_launch_viewer()
     key = kernel_fingerprint(src, global_size, local_size, name=name)
@@ -299,6 +324,8 @@ def vibejit_optimize_program(
         "name": name,
         "key": key,
         "cache_hit": False,
+        "flops": k_flops,
+        "bytes_moved": k_bytes,
         "base_us": round(base_us, 3),
         "best_us": round(best_us, 3),
         "speedup": speedup,
@@ -375,6 +402,17 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
         return k
 
     base_prg, _ = base_comp
+    # Extract FLOPs & memory bytes from tinygrad's ProgramSpec estimates for real GB/s, GFLOP/s, SOL%
+    k_flops = 0.0
+    k_bytes = 0.0
+    try:
+        from tinygrad.uop.ops import sym_infer
+        est = base_prg.src[0].arg.estimates
+        if est is not None:
+            k_flops = float(sym_infer(est.ops, var_vals))
+            k_bytes = float(sym_infer(est.mem, var_vals))
+    except Exception:
+        pass
     try:
         base_tms = tg_search._time_program(base_prg, var_vals, rawbufs_alloc, allow_test_size=allow_test_size, cnt=3)
         base_us = min(base_tms) * 1e6
@@ -534,6 +572,8 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
         "name": name,
         "key": key,
         "cache_hit": False,
+        "flops": k_flops,
+        "bytes_moved": k_bytes,
         "base_us": round(base_us, 3),
         "best_us": round(best_us, 3),
         "speedup": speedup,

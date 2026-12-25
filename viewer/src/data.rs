@@ -137,7 +137,11 @@ impl LoadedData {
     pub fn load(root_dir: &Path) -> Self {
         let mut errors = Vec::new();
 
-        let budget_path = root_dir.join("state").join("budget.json");
+        let budget_path = {
+            let p1 = root_dir.join("state").join("budget.json");
+            let p2 = root_dir.join("budget.json");
+            if p1.exists() { p1 } else { p2 }
+        };
         let budget = match fs::read_to_string(&budget_path) {
             Ok(txt) => serde_json::from_str::<BudgetInfo>(&txt).unwrap_or_else(|e| {
                 errors.push(format!("budget.json parse error: {e}"));

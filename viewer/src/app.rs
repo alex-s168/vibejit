@@ -60,7 +60,7 @@ impl ViewerApp {
             view: ActiveView::Overview,
             selected_node_id: 0,
             inspector_tab: InspectorTab::OverviewHypothesis,
-            auto_refresh: false,
+            auto_refresh: true,
             last_refresh_tick: Instant::now(),
             overview_log_scale: true,
             traj_log_scale: false,
