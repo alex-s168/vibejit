@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -39,7 +40,6 @@ def _writable_results_dir() -> Path:
 
 RESULTS_DIR = _writable_results_dir()
 VIEWER_LAUNCHER = ROOT / "viewer" / "run.sh"
-_LOCAL_VIEWER_FALLBACK = Path.home() / ".gemini/antigravity/scratch/loopnest-xe2/viewer/run.sh"
 _VIEWER_PROC: Optional[subprocess.Popen] = None
 _CFG_PRINTED = False
 
@@ -70,13 +70,13 @@ def maybe_launch_viewer() -> None:
         return
     if _VIEWER_PROC is not None and _VIEWER_PROC.poll() is None:
         return
-    launcher = None
+    launcher: Optional[Path] = None
     if os.environ.get("VIBEJIT_VIEWER_BIN"):
         launcher = Path(os.environ["VIBEJIT_VIEWER_BIN"])
+    elif (which_v := shutil.which("loopnest-viewer")):
+        launcher = Path(which_v)
     elif (ROOT / "viewer" / "target" / "release" / "loopnest-viewer").exists() and VIEWER_LAUNCHER.exists():
         launcher = VIEWER_LAUNCHER
-    elif _LOCAL_VIEWER_FALLBACK.exists():
-        launcher = _LOCAL_VIEWER_FALLBACK
 
     if launcher and launcher.exists():
         try:

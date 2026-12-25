@@ -27,7 +27,13 @@ Add `vibejit` as a flake input and include it in your `devShell` (or `PYTHONPATH
       ]);
     in {
       devShells.${system}.default = pkgs.mkShell {
-        packages = [ py pkgs.shader-slang pkgs.shaderc pkgs.vulkan-loader ];
+        packages = [
+          py
+          pkgs.shader-slang
+          pkgs.shaderc
+          pkgs.vulkan-loader
+          vibejit.packages.${system}.viewer
+        ];
         shellHook = ''
           export PYTHONPATH="${vibejit}:$PYTHONPATH"
         '';

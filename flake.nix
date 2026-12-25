@@ -1,5 +1,5 @@
 {
-  description = "LoopNest-Xe2: LoopStack IR + Slang/Vulkan Xe2 optimizer + Rust egui viewer + VIBEJIT-CL tinygrad hook";
+  description = "vibejit: LoopStack IR + Slang/Vulkan Xe2 optimizer + Rust egui viewer + VIBEJIT-CL tinygrad hook";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -21,9 +21,28 @@
         xorg.libXrandr
         xorg.libXi
       ];
+      viewerPkg = pkgs.rustPlatform.buildRustPackage {
+        pname = "loopnest-viewer";
+        version = "0.1.0";
+        src = ./viewer;
+        cargoLock = {
+          lockFile = ./viewer/Cargo.lock;
+        };
+        nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+        buildInputs = viewerLibs;
+        postFixup = ''
+          wrapProgram $out/bin/loopnest-viewer \
+            --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath viewerLibs}"
+        '';
+      };
     in {
+      packages.${system} = {
+        viewer = viewerPkg;
+        default = viewerPkg;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
-        name = "loopnest-xe2";
+        name = "vibejit";
         packages = with pkgs; [
           clang
           vulkan-headers
@@ -37,6 +56,7 @@
           rustc
           cargo
           pkg-config
+          viewerPkg
         ] ++ viewerLibs;
 
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (viewerLibs ++ [ pkgs.vulkan-loader ]);
@@ -44,14 +64,10 @@
         OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214";
 
         shellHook = ''
-          echo "LoopNest-Xe2 devShell ready (Intel Arc B580 / Mesa ANV / Slang / Vulkan 1.3)"
-          echo "  Build runner : clang -O2 src/vk_runner.c -lvulkan -lm -o build/vk_runner"
+          echo "vibejit devShell ready (Intel Arc B580 / Mesa ANV / Slang / Vulkan 1.3)"
+          echo "  Viewer       : loopnest-viewer (auto-launched when VIBEJIT_VIEWER=1)"
           echo "  Verify suite : python3 run.py verify"
           echo "  Explore/Agent: python3 run.py explore | agent"
-          echo "  Slang test   : python3 src/slang_kernels.py"
-          echo "  Q4_0 GEMV    : python3 src/q4_gemv.py"
-          echo "  Megakernel   : python3 src/megakernel.py"
-          echo "  Viewer       : ./viewer/run.sh"
         '';
       };
     };
