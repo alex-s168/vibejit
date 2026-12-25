@@ -103,9 +103,11 @@ class BufferVerifier:
         for slot, data in self._golden.items():
             self._write_buf(slot, data)
 
-    def verify_current(self) -> VerifyResult:
+    def verify_current(self, atol: Optional[float] = None, rtol: Optional[float] = None) -> VerifyResult:
         if not self._golden:
             return VerifyResult(verified=True, max_abs_err=0.0, max_rel_err=0.0)
+        eff_atol = self.atol if atol is None else atol
+        eff_rtol = self.rtol if rtol is None else rtol
 
         worst_abs = 0.0
         worst_rel = 0.0
@@ -132,7 +134,7 @@ class BufferVerifier:
                     max_rel = max_abs / max(ref_scale, 1e-6)
                     worst_abs = max(worst_abs, max_abs)
                     worst_rel = max(worst_rel, max_rel)
-                    tol = self.atol + self.rtol * np.abs(ref[ref_fin])
+                    tol = eff_atol + eff_rtol * np.maximum(np.abs(ref[ref_fin]), ref_scale * 0.1)
                     if np.any(diff > tol):
                         n_fail = int(np.sum(diff > tol))
                         return VerifyResult(

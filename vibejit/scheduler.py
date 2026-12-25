@@ -5,7 +5,7 @@ Operates directly on tinygrad's real `Scheduler` + `Opt(OptOps.*)` + Vulkan `sub
 so every candidate schedule is **provably semantically equivalent by construction** AND
 verified numerically on real live GPU buffers via `BufferVerifier`.
 
-Xe2 (Intel Arc B580) schedule space explored in 2 fast coordinate-beam stages (~10-16 trials):
+Schedule space explored in 2 fast coordinate-beam stages (~10-16 trials):
   - Subgroup size: 32 vs 16 (`VK_EXT_subgroup_size_control`)
   - `GROUP` / `GROUPTOP` (4, 8, 16, 32): SLM parallel reduction for starved-occupancy reduce kernels
   - `LOCAL` (8, 16, 32, 64, 128): Xe2 SIMD16/32-aligned workgroup shapes
@@ -21,6 +21,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .coopmat import generate_coopmat_candidates
+from .hw import get_hardware_profile
 from .ir import LoopNestSchedule
 
 
@@ -41,6 +43,41 @@ class ScheduleTrial:
     error: str = ""
     spv: bytes = b""
     slang_src: str = ""
+
+
+def render_clean_reference(preopt_ast: Any, renderer: Any) -> Tuple[str, Optional[Tuple[int, int, int]]]:
+    """
+    Render the clean, un-tiled `NOOPT` (`opts_to_apply=()`) Slang reference shader directly from
+    `preopt_ast` (WITHOUT compiling SPIR-V!) so the LLM sees a crisp 15-30 line mathematical formula
+    instead of 350 lines of tinygrad-unrolled register arrays.
+    """
+    from dataclasses import replace
+    from tinygrad.codegen import full_rewrite_to_sink, pm_to_program, do_linearize, do_render
+    from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp, PatternMatcher, UPat, graph_rewrite
+
+    try:
+        ki = preopt_ast.arg if isinstance(preopt_ast.arg, KernelInfo) else KernelInfo()
+        clean_ast = preopt_ast.replace(arg=replace(ki, opts_to_apply=()))
+        full_sink = full_rewrite_to_sink(clean_ast, renderer, optimize=True)
+        pinfo = ProgramInfo.from_sink(full_sink, renderer.target)
+        prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=pinfo)
+        pm_render_only = PatternMatcher([
+            (UPat(Ops.PROGRAM, src=(UPat(Ops.SINK, name="sink"),), name="prg"), do_linearize),
+            (UPat(Ops.PROGRAM, src=(UPat(), UPat(Ops.LINEAR, name="lin")), name="prg"), do_render),
+        ])
+        prg = graph_rewrite(prg, pm_render_only, ctx=renderer, name="vibejit clean ref render")
+        src_uop = next((s for s in prg.src if s.op is Ops.SOURCE), None)
+        if src_uop is None or not src_uop.arg:
+            return "", None
+        gs_raw, _ = pinfo.launch_dims({})
+        gws = (
+            int(gs_raw[0]) if len(gs_raw) > 0 else 1,
+            int(gs_raw[1]) if len(gs_raw) > 1 else 1,
+            int(gs_raw[2]) if len(gs_raw) > 2 else 1,
+        )
+        return str(src_uop.arg), gws
+    except Exception:
+        return "", None
 
 
 def _lower_opts_to_program(
@@ -75,8 +112,8 @@ def _lower_opts_to_program(
             int(ls_raw[1]) if ls_raw and len(ls_raw) > 1 else 1,
             int(ls_raw[2]) if ls_raw and len(ls_raw) > 2 else 1,
         )
-        # Guard Vulkan workgroup invocation limit (1024 on Xe2)
-        if lws[0] * lws[1] * lws[2] > 1024:
+        # Guard Vulkan workgroup invocation limit queried from live device
+        if lws[0] * lws[1] * lws[2] > get_hardware_profile().max_wg_invocations:
             return None
         src_uop = next((s for s in prg.src if s.op is Ops.SOURCE), None)
         bin_uop = next((s for s in prg.src if s.op is Ops.BINARY), None)
@@ -224,7 +261,7 @@ def run_parametric_autotune(
     base_src: str,
     base_gws: Tuple[int, int, int],
     base_lws: Tuple[int, int, int],
-    eval_candidate: Callable[[bytes, int, Tuple[int, int, int]], Tuple[bool, bool, float, float, str]],
+    eval_candidate: Callable[..., Tuple[bool, bool, float, float, str]],
     on_trial: Optional[Callable[[ScheduleTrial], None]] = None,
     max_trials: Optional[int] = None,
     base_applied_opts: Sequence[Any] = (),
@@ -239,37 +276,75 @@ def run_parametric_autotune(
     budget_trials = max_trials if max_trials is not None else int(os.environ.get("VIBEJIT_AUTO_TRIALS", "12"))
     trials: List[ScheduleTrial] = []
 
-    # Trial 0: Baseline (heuristic, sg=32)
-    ok32, ver32, t32, err32, msg32 = eval_candidate(base_spv, 32, base_gws)
+    hw = get_hardware_profile()
+    sg0 = hw.subgroup_candidates[0] if hw.subgroup_candidates else 32
+
+    # Trial 0: Baseline (heuristic, default subgroup size)
+    ok0, ver0, t0, err0, msg0 = eval_candidate(base_spv, sg0, base_gws)
     best = ScheduleTrial(
-        idx=0, stage="sg32", opts=[], subgroup_size=32,
-        gws=base_gws, lws=base_lws, ok=ok32, verified=ver32,
-        time_us=t32 if ok32 else None, max_abs_err=err32,
-        rationale="baseline heuristic (sg=32)", error=msg32,
+        idx=0, stage=f"sg{sg0}", opts=[], subgroup_size=sg0,
+        gws=base_gws, lws=base_lws, ok=ok0, verified=ver0,
+        time_us=t0 if ok0 else None, max_abs_err=err0,
+        rationale=f"baseline heuristic (sg={sg0})", error=msg0,
         spv=base_spv, slang_src=base_src,
     )
     trials.append(best)
     if on_trial:
         on_trial(best)
-    if not ok32:
+    if not ok0:
         return best, trials
 
-    # Trial 1: Baseline (heuristic, sg=16)
-    ok16, ver16, t16, err16, msg16 = eval_candidate(base_spv, 16, base_gws)
-    tr16 = ScheduleTrial(
-        idx=1, stage="sg16", opts=[], subgroup_size=16,
-        gws=base_gws, lws=base_lws, ok=ok16, verified=ver16,
-        time_us=t16 if ok16 else None, max_abs_err=err16,
-        rationale="baseline heuristic (sg=16)", error=msg16,
-        spv=base_spv, slang_src=base_src,
-    )
-    trials.append(tr16)
-    if on_trial:
-        on_trial(tr16)
-    if ok16 and ver16 and (best.time_us is None or t16 < best.time_us):
-        best = tr16
+    # Trial 1+: Alternate subgroup sizes supported by live device (`VK_EXT_subgroup_size_control`)
+    for alt_sg in hw.subgroup_candidates[1:]:
+        ok_a, ver_a, t_a, err_a, msg_a = eval_candidate(base_spv, alt_sg, base_gws)
+        tr_a = ScheduleTrial(
+            idx=len(trials), stage=f"sg{alt_sg}", opts=[], subgroup_size=alt_sg,
+            gws=base_gws, lws=base_lws, ok=ok_a, verified=ver_a,
+            time_us=t_a if ok_a else None, max_abs_err=err_a,
+            rationale=f"baseline heuristic (sg={alt_sg})", error=msg_a,
+            spv=base_spv, slang_src=base_src,
+        )
+        trials.append(tr_a)
+        if on_trial:
+            on_trial(tr_a)
+        if ok_a and ver_a and (best.time_us is None or t_a < best.time_us):
+            best = tr_a
 
     if preopt_ast is None or renderer is None or budget_trials <= 2:
+        return best, trials
+
+    # Stage A.5: Automatic Universal `VK_KHR_cooperative_matrix` Implicit-GEMM Lowering!
+    # Lowers Conv2d (fwd/bwd_in/bwd_w), Linear GEMM, and Batched Attention contractions straight
+    # to hardware tensor cores (querying live CMxCNxCK from Vulkan — 100% GPU-agnostic!).
+    coop_won = False
+    for cm_lbl, cm_spv, cm_src, cm_gws, cm_lws, cm_sg, cm_cms in generate_coopmat_candidates(preopt_ast, hw=hw):
+        ok_c, ver_c, t_c, merr_c, emsg_c = eval_candidate(cm_spv, cm_sg, cm_gws, True)
+        tr_c = ScheduleTrial(
+            idx=len(trials),
+            stage=cm_lbl,
+            opts=[],
+            subgroup_size=cm_sg,
+            gws=cm_gws,
+            lws=cm_lws,
+            ok=ok_c,
+            verified=ver_c,
+            time_us=t_c if ok_c else None,
+            max_abs_err=merr_c,
+            compile_ms=round(cm_cms, 2),
+            rationale=f"VK_KHR_cooperative_matrix Implicit-GEMM {cm_lbl} (wg={cm_lws}, sg={cm_sg})",
+            error=emsg_c,
+            spv=cm_spv,
+            slang_src=cm_src,
+        )
+        trials.append(tr_c)
+        if on_trial:
+            on_trial(tr_c)
+        if ok_c and ver_c and (best.time_us is None or t_c < best.time_us):
+            best = tr_c
+            coop_won = True
+
+    # If hardware tensor cores already beat baseline by >2x, skip slow scalar Opt sweeps!
+    if coop_won and best.time_us is not None and trials[0].time_us and best.time_us < trials[0].time_us * 0.5:
         return best, trials
 
     # Stage B: Mutate & refine heuristic LoopNest Opt schedules with hang-safety guard

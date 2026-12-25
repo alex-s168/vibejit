@@ -10,7 +10,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from .compiler import STATE_DIR
 
@@ -89,6 +89,27 @@ class VibeJitCache:
             except Exception:
                 return None
         return None
+
+    def get_best_for_prog(self, prog_key: str, orig_gws: Any) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Return `(cache_key, entry)` for the FASTEST verified cached variant of `(prog_key, orig_gws)`."""
+        if not prog_key:
+            return None
+        target_gws = list(orig_gws) if orig_gws is not None else None
+        best_pair: Optional[Tuple[str, Dict[str, Any]]] = None
+        best_us = float("inf")
+        for k, v in self._mem.items():
+            if not isinstance(v, dict) or not v.get("ok") or not v.get("verified", True):
+                continue
+            if v.get("prog_key") != prog_key:
+                continue
+            if target_gws is not None and v.get("orig_gws") and list(v.get("orig_gws")) != target_gws:
+                continue
+            tu = v.get("best_us")
+            if isinstance(tu, (int, float)) and 0 < tu < best_us:
+                if (self.cache_dir / f"{k}.spv").exists():
+                    best_us = float(tu)
+                    best_pair = (k, v)
+        return best_pair
 
     def put(self, key: str, entry: Dict[str, Any], spv_bytes: Optional[bytes] = None) -> None:
         entry = dict(entry)

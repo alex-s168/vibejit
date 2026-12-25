@@ -8,7 +8,7 @@ SLM promotion, and low-occupancy Split-K happen on the unified whole-graph LoopN
 Pipeline inside `get_kernel_graph(sink)`:
   1. Pre-rangeify Split-K (`vibejit_split_reduceop`):
        Detects heavy reductions with starved output parallelism (e.g., Conv weight-grad
-       emitting only 8..48 workgroups on a 20-Xe2-core Arc B580) and splits their reduce axis.
+       emitting only 8..48 workgroups) and splits their reduce axis for full GPU occupancy.
   2. Whole-Graph LoopNest `FusionGraph` Extraction (right after `run_rangeify`):
        Deduplicates structurally repeated stages (e.g., 3x Attn blocks -> 1 template).
   3. Deterministic + Agent-Guided `Ops.STAGE` Fusion:
@@ -249,7 +249,7 @@ def build_fusion_graph(tsink: Any) -> Tuple[FusionGraph, Dict[Any, int], Dict[in
 
 def _vibejit_split_reduceop(reduce: Any, x: Any) -> Any:
     """
-    Occupancy-aware Split-K pre-rangeify pass for Intel Arc B580 (20 Xe2 cores).
+    Occupancy-aware Split-K pre-rangeify pass for low-parallelism weight-gradient contractions.
     Tinygrad's default `split_reduceop` only triggers at reduce_ratio >= 32768, leaving
     medium-output heavy reductions (like Conv weight-grad with 8..48 workgroups!) starved.
     """
@@ -369,6 +369,8 @@ def _vibejit_remove_bufferize(ctx: _StageFusionCtx, src: Any, buf: Any, idx: Any
         UOp.sink(*[x.src[0] for x in reduces]).toposort(gate=buf_gate)
 
     if buffer_in_reduce:
+        if not ctx.allow_slm_promote:
+            return None
         want_slm = ctx.allow_slm_promote or (sig and sig in ctx.force_slm_sigs)
         if not want_slm:
             return None

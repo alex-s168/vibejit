@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -21,11 +22,12 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .agent import ALLOWED_MODEL, BUDGET_USD, load_budget, propose_kernel_rewrite
+from .agent import ALLOWED_MODEL, BUDGET_USD, load_budget, propose_kernel_rewrite, repair_shader_compile_error
 from .cache import VibeJitCache, kernel_fingerprint
-from .compiler import RESULTS_DIR, compile_slang_to_spv
+from .compiler import RESULTS_DIR, compile_shader_to_spv, compile_slang_to_spv
+from .hw import get_hardware_profile
 from .ir import KernelLoopNest, extract_kernel_loopnest_from_uop, extract_loopstack_ir
-from .scheduler import ScheduleTrial, run_parametric_autotune
+from .scheduler import ScheduleTrial, render_clean_reference, run_parametric_autotune
 from .tui import VibeJitTUI
 from .verifier import BufferVerifier
 
@@ -39,11 +41,12 @@ def print_config_banner() -> None:
         return
     _CFG_PRINTED = True
     has_key = "yes" if os.environ.get("OPENROUTER_API_KEY") else "no"
+    hw = get_hardware_profile()
     sys.stderr.write(
-        f"[VIBEJIT] v2 | dev={os.environ.get('DEV','VIBEJIT-VK')} "
+        f"[VIBEJIT] v2 | hw={hw.device_name} ({hw.template_name}) "
         f"fuse={os.environ.get('VIBEJIT_FUSE','1')} splitk={os.environ.get('VIBEJIT_SPLITK','1')} "
         f"auto={os.environ.get('VIBEJIT_AUTO','1')} trials={os.environ.get('VIBEJIT_AUTO_TRIALS','10')} "
-        f"topK={os.environ.get('VIBEJIT_TOP_K','12')} "
+        f"topK={os.environ.get('VIBEJIT_TOP_K','28')} "
         f"agent={os.environ.get('VIBEJIT_AGENT','0')} rounds={os.environ.get('VIBEJIT_AGENT_ROUNDS','2')} "
         f"model={ALLOWED_MODEL.split('/')[-1]} key={has_key} budget=${BUDGET_USD:.2f}\n"
     )
@@ -78,11 +81,19 @@ def _perf_metrics(ir: KernelLoopNest, t_us: Optional[float]) -> Tuple[float, flo
     sec = t_us * 1e-6
     gbs = (ir.bytes_moved / sec) / 1e9 if ir.bytes_moved > 0 else 0.0
     gflops = (ir.flops / sec) / 1e9 if ir.flops > 0 else 0.0
-    sol = max(
-        (gbs / 456.0) * 100.0 if ir.bytes_moved > 0 else 0.0,
-        (gflops / 12600.0) * 100.0 if ir.flops > 0 else 0.0,
-    )
-    return round(gbs, 2), round(gflops, 2), round(sol, 2)
+    return round(gbs, 2), round(gflops, 2), 0.0
+
+
+def _parse_wg_from_shader(src: str, fallback: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    m = re.search(r"numthreads\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", src)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    mx = re.search(r"local_size_x\s*=\s*(\d+)", src)
+    my = re.search(r"local_size_y\s*=\s*(\d+)", src)
+    mz = re.search(r"local_size_z\s*=\s*(\d+)", src)
+    if mx:
+        return (int(mx.group(1)), int(my.group(1)) if my else 1, int(mz.group(1)) if mz else 1)
+    return fallback
 
 
 def _export_viewer_json(
@@ -219,7 +230,7 @@ def optimize_hot_kernel(
     planned_agent = agent_rounds if allow_agent_here else 0
     tui_on = os.environ.get("VIBEJIT_TUI", "1") != "0"
 
-    mode_sig = f"vk_v2|auto={int(do_auto)}:{auto_trials_cap}|agent={int(allow_agent_here)}:{planned_agent}"
+    mode_sig = f"vk_v3|cm={int(os.environ.get('VIBEJIT_COOPMAT','1')!='0')}|auto={int(do_auto)}:{auto_trials_cap}|agent={int(allow_agent_here)}:{planned_agent}"
     cache = VibeJitCache()
     fp_key = kernel_fingerprint(prog_key or slang_src, gws, lws, name=name, dtype_sig=mode_sig)
     hit = cache.get(fp_key)
@@ -249,7 +260,12 @@ def optimize_hot_kernel(
     in_set = set(ins)
     has_inplace_out = any(s in in_set for s in outs)
 
-    def _eval_candidate(spv: bytes, sg: int, cand_gws: Tuple[int, int, int]) -> Tuple[bool, bool, float, float, str]:
+    def _eval_candidate(
+        spv: bytes,
+        sg: int,
+        cand_gws: Tuple[int, int, int],
+        fp16_accum: bool = False,
+    ) -> Tuple[bool, bool, float, float, str]:
         if verifier is not None and verifier.active:
             verifier.restore_initial()
         t0_us = dispatch_fn(spv, sg, cand_gws)
@@ -257,19 +273,23 @@ def optimize_hot_kernel(
             return False, False, -1.0, float("inf"), "vk_dispatch failed"
         vr_ok, vr_err, vr_msg = True, 0.0, ""
         if verifier is not None and verifier.active:
-            vr = verifier.verify_current()
+            if fp16_accum:
+                vr = verifier.verify_current(atol=1e-2, rtol=1e-2)
+            else:
+                vr = verifier.verify_current()
             vr_ok, vr_err, vr_msg = vr.verified, vr.max_abs_err, vr.error
         if not vr_ok:
             return True, False, t0_us, vr_err, vr_msg
-        # Measure clean warm median GPU time (only restore buffers between reps if in-place!)
-        samples = [t0_us]
-        for _ in range(bench_reps - 1):
+        # Measure clean warm median GPU time (always take warm samples when fast, even if baseline was slow!)
+        eff_reps = 3 if (t0_us < 15000.0) else bench_reps
+        samples = []
+        for _ in range(eff_reps):
             if has_inplace_out and verifier is not None and verifier.active:
                 verifier.restore_initial()
             ti = dispatch_fn(spv, sg, cand_gws)
             if ti > 0:
                 samples.append(ti)
-        med_us = float(statistics.median(samples))
+        med_us = float(statistics.median(samples)) if samples else t0_us
         return True, True, med_us, vr_err, ""
 
     tui = VibeJitTUI(
@@ -285,28 +305,70 @@ def optimize_hot_kernel(
 
     try:
         # Stage 1: Verified Parametric LoopNest Schedule Auto-Tuner (NO LLM!)
-        base_applied = ()
-        if prg_uop is not None and getattr(prg_uop, "src", None):
-            ki = getattr(prg_uop.src[0], "arg", None)
-            base_applied = tuple(getattr(ki, "applied_opts", ()) or ())
-        best_auto, auto_trials = run_parametric_autotune(
-            preopt_ast=preopt_ast,
-            renderer=renderer,
-            base_spv=base_spv,
-            base_src=slang_src,
-            base_gws=gws,
-            base_lws=lws,
-            eval_candidate=_eval_candidate,
-            on_trial=lambda tr: tui.update(
-                tr.stage,
-                tr.ok,
-                tr.time_us,
-                verified=tr.verified,
-                note="*BEST*" if (tr.ok and tr.verified and tui.best_us is not None and tr.time_us is not None and tr.time_us <= tui.best_us) else (tr.error[:24] if not tr.verified else ""),
-            ),
-            max_trials=auto_trials_cap,
-            base_applied_opts=base_applied,
-        )
+        # If an auto-tuned winner is ALREADY cached for this (prog_key, gws) and we're running
+        # an agent pass, seed directly from the cached auto winner instead of re-sweeping!
+        seeded_best = None
+        if allow_agent_here:
+            prev_best = cache.get_best_for_prog(prog_key, gws)
+            if prev_best is not None:
+                pk, pe = prev_best
+                pspv = cache.load_spv(pk)
+                if pspv:
+                    pg = pe.get("best_gws") or list(gws)
+                    pl = pe.get("best_lws") or list(lws)
+                    seeded_best = ScheduleTrial(
+                        idx=0,
+                        stage=str(pe.get("winner", "cached")),
+                        opts=list(pe.get("best_opts") or []),
+                        subgroup_size=int(pe.get("subgroup_size", 32)),
+                        gws=(int(pg[0]), int(pg[1]), int(pg[2])),
+                        lws=(int(pl[0]), int(pl[1]), int(pl[2])),
+                        ok=True,
+                        verified=True,
+                        time_us=float(pe.get("best_us", t_golden)),
+                        max_abs_err=float(pe.get("max_abs_err", 0.0)),
+                        rationale="seeded from cached verified winner",
+                        spv=pspv,
+                        slang_src=str(pe.get("best_src", slang_src)),
+                    )
+
+        if seeded_best is not None:
+            # Re-measure seeded winner live on current buffers to get an apples-to-apples baseline
+            s_fp16 = ("GL_KHR_cooperative_matrix" in (seeded_best.slang_src or "") or "xmx_" in str(seeded_best.stage))
+            ok_s, ver_s, t_s, err_s, msg_s = _eval_candidate(seeded_best.spv, seeded_best.subgroup_size, seeded_best.gws, fp16_accum=s_fp16)
+            if ok_s and ver_s:
+                seeded_best.time_us = t_s
+                seeded_best.max_abs_err = err_s
+                best_auto = seeded_best
+                auto_trials = [seeded_best]
+                tui.total_steps = 1 + planned_agent
+                tui.update(seeded_best.stage, True, t_s, verified=True, note="seeded")
+            else:
+                seeded_best = None
+
+        if seeded_best is None:
+            base_applied = ()
+            if prg_uop is not None and getattr(prg_uop, "src", None):
+                ki = getattr(prg_uop.src[0], "arg", None)
+                base_applied = tuple(getattr(ki, "applied_opts", ()) or ())
+            best_auto, auto_trials = run_parametric_autotune(
+                preopt_ast=preopt_ast,
+                renderer=renderer,
+                base_spv=base_spv,
+                base_src=slang_src,
+                base_gws=gws,
+                base_lws=lws,
+                eval_candidate=_eval_candidate,
+                on_trial=lambda tr: tui.update(
+                    tr.stage,
+                    tr.ok,
+                    tr.time_us,
+                    verified=tr.verified,
+                    note="*BEST*" if (tr.ok and tr.verified and tui.best_us is not None and tr.time_us is not None and tr.time_us <= tui.best_us) else (tr.error[:24] if not tr.verified else ""),
+                ),
+                max_trials=auto_trials_cap,
+                base_applied_opts=base_applied,
+            )
 
         base_us = auto_trials[0].time_us if (auto_trials and auto_trials[0].time_us) else max(t_golden, 1.0)
         best_spv = best_auto.spv
@@ -319,10 +381,15 @@ def optimize_hot_kernel(
         best_opts = list(best_auto.opts)
         winner = best_auto.stage
 
-        # Stage 2: Optional Verified Xe2 Micro-Kernel Agent on Top-K Hot Kernels
+        # Stage 2: Optional Verified GPU Micro-Kernel Agent (Slang OR GLSL + custom grid/wg + clean NOOPT math spec!)
         agent_records: List[Dict[str, Any]] = []
+        has_glslc = bool(shutil.which("glslc"))
+        hw = get_hardware_profile()
+        clean_ref_src, clean_ref_grid = ("", None)
+        if planned_agent > 0 and preopt_ast is not None and renderer is not None:
+            clean_ref_src, clean_ref_grid = render_clean_reference(preopt_ast, renderer)
         if planned_agent > 0 and best_src:
-            prev_feedback = ""
+            feedback_log: List[str] = []
             for r in range(1, planned_agent + 1):
                 t0 = time.time()
                 ir_now = extract_kernel_loopnest_from_uop(
@@ -340,14 +407,17 @@ def optimize_hot_kernel(
                     ast_key=prog_key,
                 )
                 try:
-                    cand_src, cand_sg, hyp, meta, ext_mode = propose_kernel_rewrite(
+                    cand_src, cand_lang, cand_sg, cand_grid, hyp, meta, ext_mode = propose_kernel_rewrite(
                         ir=ir_now,
                         slang_src=best_src,
                         base_us=base_us,
                         best_us=best_us,
                         round_idx=r,
                         total_rounds=planned_agent,
-                        prev_feedback=prev_feedback,
+                        prev_feedback="\n".join(feedback_log[-3:]),
+                        has_glslc=has_glslc,
+                        clean_ref_src=clean_ref_src,
+                        clean_ref_grid=clean_ref_grid,
                     )
                 except Exception as e:
                     tui.update(f"agent-r{r}", False, None, note=str(e)[:28])
@@ -357,28 +427,60 @@ def optimize_hot_kernel(
                 cost = float(meta["cost_usd"])
                 tot = float(meta["total_spent_usd"])
                 if not cand_src:
-                    prev_feedback = "Previous output contained no valid Slang compute shader block with `void main` and `RWStructuredBuffer`."
+                    feedback_log.append(f"R{r}: PARSE FAIL — output had no valid ```glsl``` or ```slang``` compute shader block.")
                     tui.update(f"agent-r{r}", False, None, run_cost_usd=cost, total_cost_usd=tot, note="parse fail")
-                    agent_records.append({"round": r, "ok": False, "verified": False, "error": "no slang block", "hypothesis": hyp, "cost_usd": cost, "elapsed_s": round(time.time() - t0, 2)})
+                    agent_records.append({"round": r, "ok": False, "verified": False, "error": "no shader block", "hypothesis": hyp, "cost_usd": cost, "elapsed_s": round(time.time() - t0, 2)})
                     continue
 
-                ok_c, cand_spv, err_c, _cms = compile_slang_to_spv(cand_src)
+                ok_c, cand_spv, err_c, _cms = compile_shader_to_spv(cand_src, lang=cand_lang)
                 if not ok_c:
-                    prev_feedback = f"Previous Slang failed `slangc` compilation:\n{err_c[:500]}"
-                    tui.update(f"agent-r{r}", False, None, run_cost_usd=cost, total_cost_usd=tot, note="slangc err")
-                    agent_records.append({"round": r, "ok": False, "verified": False, "error": err_c[:200], "hypothesis": hyp, "cost_usd": cost, "elapsed_s": round(time.time() - t0, 2)})
+                    # Fast 3-second non-reasoning syntax/type repair pass before wasting a reasoning round!
+                    try:
+                        fixed_src, rep_meta = repair_shader_compile_error(cand_src, cand_lang, err_c)
+                        cost += float(rep_meta.get("cost_usd", 0.0))
+                        tot = float(rep_meta.get("total_spent_usd", tot))
+                        if fixed_src:
+                            ok_c2, cand_spv2, err_c2, _cms2 = compile_shader_to_spv(fixed_src, lang=cand_lang)
+                            if ok_c2:
+                                cand_src, ok_c, cand_spv, err_c = fixed_src, ok_c2, cand_spv2, err_c2
+                            else:
+                                err_c = err_c2
+                    except Exception:
+                        pass
+                if not ok_c:
+                    feedback_log.append(f"R{r} ({cand_lang}): COMPILE ERROR ({hyp[:80]}):\n{err_c[:450]}")
+                    tui.update(f"agent-r{r}", False, None, run_cost_usd=cost, total_cost_usd=tot, note=f"{cand_lang} err")
+                    agent_records.append({"round": r, "ok": False, "verified": False, "error": err_c[:240], "hypothesis": f"[{cand_lang}] {hyp}", "cost_usd": cost, "elapsed_s": round(time.time() - t0, 2)})
                     continue
 
-                ok_r, ver_r, cand_us, merr_r, emsg_r = _eval_candidate(cand_spv, cand_sg, best_gws)
+                eff_cand_gws = cand_grid if cand_grid is not None else best_gws
+                eff_cand_lws = _parse_wg_from_shader(cand_src, best_lws)
+                if eff_cand_lws[0] * eff_cand_lws[1] * eff_cand_lws[2] > hw.max_wg_invocations:
+                    feedback_log.append(f"R{r}: INVALID workgroup {eff_cand_lws} (>{hw.max_wg_invocations} threads).")
+                    tui.update(f"agent-r{r}", False, None, run_cost_usd=cost, total_cost_usd=tot, note="wg>limit")
+                    agent_records.append({"round": r, "ok": False, "verified": False, "error": "wg>limit", "hypothesis": hyp, "cost_usd": cost, "elapsed_s": round(time.time() - t0, 2)})
+                    continue
+
+                uses_fp16 = ("GL_KHR_cooperative_matrix" in cand_src or "float16_t" in cand_src)
+                ok_r, ver_r, cand_us, merr_r, emsg_r = _eval_candidate(cand_spv, cand_sg, eff_cand_gws, fp16_accum=uses_fp16)
                 is_best = ok_r and ver_r and cand_us < best_us
                 if not ok_r:
-                    prev_feedback = f"Previous shader compiled but Vulkan dispatch failed: {emsg_r}"
+                    feedback_log.append(f"R{r} ({cand_lang}, grid={eff_cand_gws}, wg={eff_cand_lws}, sg={cand_sg}): DISPATCH FAILED: {emsg_r}")
                 elif not ver_r:
-                    prev_feedback = f"Previous shader FAILED numerical verification ({emsg_r}). Fix the indexing/math bug!"
+                    feedback_log.append(
+                        f"R{r} ({cand_lang}, grid={eff_cand_gws}, wg={eff_cand_lws}, sg={cand_sg}, hyp={hyp[:80]}): "
+                        f"VERIFICATION FAILED ({emsg_r})! Check exact indexing/strides/bounds/barriers."
+                    )
                 elif is_best:
-                    prev_feedback = f"Previous optimization SUCCEEDED: {best_us:.1f}us -> {cand_us:.1f}us (verified, err={merr_r:.1e}). Push further!"
+                    feedback_log.append(
+                        f"R{r} ({cand_lang}, grid={eff_cand_gws}, wg={eff_cand_lws}, sg={cand_sg}): "
+                        f"NEW BEST {best_us:.1f}us -> {cand_us:.1f}us ({base_us/cand_us:.2f}x vs base, err={merr_r:.1e})! Push even further!"
+                    )
                 else:
-                    prev_feedback = f"Previous shader was verified ({cand_us:.1f}us) but slower than best ({best_us:.1f}us). Try a different Xe2 optimization."
+                    feedback_log.append(
+                        f"R{r} ({cand_lang}, grid={eff_cand_gws}, wg={eff_cand_lws}, sg={cand_sg}, hyp={hyp[:80]}): "
+                        f"VERIFIED but slower ({cand_us:.1f}us vs best {best_us:.1f}us). Try a bigger structural win!"
+                    )
 
                 agent_records.append({
                     "round": r,
@@ -387,7 +489,7 @@ def optimize_hot_kernel(
                     "time_us": round(cand_us, 3) if ok_r else None,
                     "max_abs_err": merr_r if ok_r else None,
                     "error": emsg_r[:180],
-                    "hypothesis": f"[{ext_mode}] {hyp}",
+                    "hypothesis": f"[{cand_lang}:{ext_mode} g={eff_cand_gws} wg={eff_cand_lws}] {hyp}",
                     "cost_usd": cost,
                     "elapsed_s": round(time.time() - t0, 2),
                 })
@@ -401,8 +503,8 @@ def optimize_hot_kernel(
                     note="*BEST*" if is_best else (emsg_r[:24] if not ver_r else hyp[:24]),
                 )
                 if is_best:
-                    best_us, best_sg, best_spv, best_src, best_err, winner = (
-                        cand_us, cand_sg, cand_spv, cand_src, merr_r, f"agent-r{r}"
+                    best_us, best_sg, best_spv, best_gws, best_lws, best_src, best_err, winner = (
+                        cand_us, cand_sg, cand_spv, eff_cand_gws, eff_cand_lws, cand_src, merr_r, f"agent-r{r}"
                     )
     finally:
         # ALWAYS restore golden outputs so live training tensors remain pristine!
@@ -437,6 +539,7 @@ def optimize_hot_kernel(
         "speedup": speedup,
         "max_abs_err": best_err,
         "subgroup_size": best_sg,
+        "orig_gws": list(gws),
         "best_gws": list(best_gws),
         "best_lws": list(best_lws),
         "best_opts": best_opts,

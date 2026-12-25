@@ -108,6 +108,66 @@ def compile_slang_to_spv(
     return True, spv_bytes, "ok", elapsed_ms
 
 
+def compile_glsl_to_spv(
+    glsl_src: str,
+    target_env: str = "vulkan1.3",
+    opt_flag: str = "-O",
+) -> Tuple[bool, bytes, str, float]:
+    """
+    Compile Vulkan 460 GLSL compute shader -> raw SPIR-V bytes via `glslc` with SHA-256 caching.
+    Unlocks native Xe2 `GL_KHR_cooperative_matrix` (XMX DPAS), `subgroupAdd`, and `vec4` buffer aliases.
+    """
+    t0 = time.perf_counter()
+    glslc = shutil.which("glslc")
+    if not glslc:
+        return False, b"", "glslc not found in PATH", 0.0
+
+    key = hashlib.sha256(f"glsl:{target_env}:{opt_flag}:{glsl_src}".encode("utf-8")).hexdigest()[:24]
+    cached_spv = SPV_CACHE_DIR / f"glsl_{key}.spv"
+    if cached_spv.exists():
+        try:
+            spv_bytes = cached_spv.read_bytes()
+            if len(spv_bytes) >= 20:
+                return True, spv_bytes, "cache_hit", (time.perf_counter() - t0) * 1000.0
+        except OSError:
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="vj_glsl_") as td:
+        tdir = Path(td)
+        src_p = tdir / "kernel.comp"
+        out_p = tdir / "kernel.spv"
+        src_p.write_text(glsl_src, encoding="utf-8")
+        cmd = [
+            glslc,
+            "-fshader-stage=compute",
+            f"--target-env={target_env}",
+            opt_flag,
+            str(src_p),
+            "-o",
+            str(out_p),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if proc.returncode != 0:
+            return False, b"", (proc.stderr or proc.stdout).strip()[:1600], elapsed_ms
+        spv_bytes = out_p.read_bytes()
+
+    try:
+        tmp = SPV_CACHE_DIR / f".tmp_{os.getpid()}_{key}.spv"
+        tmp.write_bytes(spv_bytes)
+        tmp.replace(cached_spv)
+    except OSError:
+        pass
+    return True, spv_bytes, "ok", elapsed_ms
+
+
+def compile_shader_to_spv(src: str, lang: str = "slang") -> Tuple[bool, bytes, str, float]:
+    """Dispatch to `glslc` for GLSL (`#version 450/460`) or `slangc` for Slang."""
+    if lang == "glsl" or src.lstrip().startswith("#version "):
+        return compile_glsl_to_spv(src)
+    return compile_slang_to_spv(src)
+
+
 def lookup_slang_for_spv(spv_bytes: bytes) -> str:
     spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
     p = SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang"

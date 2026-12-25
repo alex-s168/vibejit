@@ -131,10 +131,10 @@ class SessionProfiler:
         if not self.profiles:
             return False
 
-        top_k = int(os.environ.get("VIBEJIT_TOP_K", "12"))
-        cover_pct = float(os.environ.get("VIBEJIT_COVER_PCT", "85.0"))
-        min_share_pct = float(os.environ.get("VIBEJIT_MIN_SHARE_PCT", "1.0"))
-        min_us = float(os.environ.get("VIBEJIT_MIN_US", "50.0"))
+        top_k = int(os.environ.get("VIBEJIT_TOP_K", "28"))
+        cover_pct = float(os.environ.get("VIBEJIT_COVER_PCT", "96.0"))
+        min_share_pct = float(os.environ.get("VIBEJIT_MIN_SHARE_PCT", "0.25"))
+        min_us = float(os.environ.get("VIBEJIT_MIN_US", "40.0"))
 
         ranked = sorted(self.profiles.values(), key=lambda p: p.total_us, reverse=True)
         tot = max(self.total_gpu_us, 1e-6)
@@ -156,7 +156,10 @@ class SessionProfiler:
 
         self.hot_order = [p.prog_key for p in selected]
         self.hot_set = set(self.hot_order)
-        self.phase = self.PHASE_TUNING if self.hot_set else self.PHASE_RUNNING
+        if not self.hot_set or self.hot_set.issubset(self.tuned_keys):
+            self.phase = self.PHASE_RUNNING
+        else:
+            self.phase = self.PHASE_TUNING
 
         if os.environ.get("VIBEJIT_TUI", "1") != "0":
             cov = 100.0 * cum_us / tot

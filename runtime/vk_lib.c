@@ -40,7 +40,13 @@ typedef struct {
     VkQueryPool qpool;
     VkPhysicalDeviceMemoryProperties mp;
     VkPhysicalDeviceProperties props;
+    VkPhysicalDeviceSubgroupProperties sg_props;
     int ext_sg_ctrl;
+    int ext_f16;
+    int ext_coop;
+    uint32_t coop_m;
+    uint32_t coop_n;
+    uint32_t coop_k;
     int batch_open;
     uint32_t batch_count;
     int ready;
@@ -127,6 +133,13 @@ int vj_init(void) {
     free(pds);
 
     vkGetPhysicalDeviceProperties(g_ctx.pd, &g_ctx.props);
+    g_ctx.sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    g_ctx.sg_props.pNext = NULL;
+    VkPhysicalDeviceProperties2 props2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &g_ctx.sg_props
+    };
+    vkGetPhysicalDeviceProperties2(g_ctx.pd, &props2);
     vkGetPhysicalDeviceMemoryProperties(g_ctx.pd, &g_ctx.mp);
 
     uint32_t ec = 0;
@@ -136,6 +149,38 @@ int vj_init(void) {
     g_ctx.ext_sg_ctrl = has_ext(exts, ec, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     int ext_f16 = has_ext(exts, ec, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
     int ext_coop = has_ext(exts, ec, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    g_ctx.ext_f16 = ext_f16;
+    g_ctx.ext_coop = ext_coop;
+    g_ctx.coop_m = 0; g_ctx.coop_n = 0; g_ctx.coop_k = 0;
+    if (ext_coop && ext_f16) {
+        PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fn_cm =
+            (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+                g_ctx.inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        if (fn_cm) {
+            uint32_t cmc = 0;
+            fn_cm(g_ctx.pd, &cmc, NULL);
+            if (cmc > 0) {
+                VkCooperativeMatrixPropertiesKHR* cmp =
+                    (VkCooperativeMatrixPropertiesKHR*)calloc(cmc, sizeof(*cmp));
+                for (uint32_t i = 0; i < cmc; i++)
+                    cmp[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                fn_cm(g_ctx.pd, &cmc, cmp);
+                for (uint32_t i = 0; i < cmc; i++) {
+                    if (cmp[i].scope == VK_SCOPE_SUBGROUP_KHR &&
+                        cmp[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                        cmp[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                        cmp[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                        cmp[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                        g_ctx.coop_m = cmp[i].MSize;
+                        g_ctx.coop_n = cmp[i].NSize;
+                        g_ctx.coop_k = cmp[i].KSize;
+                        break;
+                    }
+                }
+                free(cmp);
+            }
+        }
+    }
     int ext_mm = has_ext(exts, ec, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
     int ext_sg_ext = has_ext(exts, ec, VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME);
     free(exts);
@@ -241,6 +286,45 @@ const char* vj_device_name(void) {
     if (!g_ctx.ready && vj_init() != 0) return "unavailable";
     return g_ctx.props.deviceName;
 }
+
+uint32_t vj_vendor_id(void) {
+    if (!g_ctx.ready && vj_init() != 0) return 0;
+    return g_ctx.props.vendorID;
+}
+
+uint32_t vj_max_shared_mem(void) {
+    if (!g_ctx.ready && vj_init() != 0) return 32768;
+    return g_ctx.props.limits.maxComputeSharedMemorySize;
+}
+
+uint32_t vj_max_wg_invocations(void) {
+    if (!g_ctx.ready && vj_init() != 0) return 256;
+    return g_ctx.props.limits.maxComputeWorkGroupInvocations;
+}
+
+uint32_t vj_subgroup_size(void) {
+    if (!g_ctx.ready && vj_init() != 0) return 32;
+    return g_ctx.sg_props.subgroupSize ? g_ctx.sg_props.subgroupSize : 32;
+}
+
+int vj_has_sg_ctrl(void) {
+    if (!g_ctx.ready && vj_init() != 0) return 0;
+    return g_ctx.ext_sg_ctrl;
+}
+
+int vj_has_coop_matrix(void) {
+    if (!g_ctx.ready && vj_init() != 0) return 0;
+    return g_ctx.ext_coop;
+}
+
+int vj_has_fp16(void) {
+    if (!g_ctx.ready && vj_init() != 0) return 0;
+    return g_ctx.ext_f16;
+}
+
+uint32_t vj_coop_m(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.coop_m; }
+uint32_t vj_coop_n(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.coop_n; }
+uint32_t vj_coop_k(void) { if (!g_ctx.ready && vj_init() != 0) return 0; return g_ctx.coop_k; }
 
 void* vj_alloc(uint64_t size) {
     if (!g_ctx.ready && vj_init() != 0) return NULL;

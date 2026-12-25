@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .compiler import ROOT, STATE_DIR
+from .hw import get_hardware_profile
 from .ir import FusionGraph, KernelLoopNest
 
 ALLOWED_MODEL = os.environ.get("VIBEJIT_MODEL", "deepseek/deepseek-v4.1-flash-1214")
@@ -73,12 +74,8 @@ def _save_budget(state: Dict[str, Any]) -> None:
 
 
 def load_guides() -> str:
-    parts: List[str] = []
-    for rel in ("docs/xe2_b580_tricks.md", "docs/xe2_xmx_dpas_guide.md"):
-        p = ROOT / rel
-        if p.exists():
-            parts.append(p.read_text(encoding="utf-8").strip())
-    return "\n\n---\n".join(parts)
+    """Load ONLY the active hardware template selected by live Vulkan probing / `VIBEJIT_HW_TEMPLATE`."""
+    return get_hardware_profile().load_template_text()
 
 
 def extract_json(text: str) -> Optional[Dict[str, Any]]:
@@ -131,14 +128,12 @@ def _fuzzy_replace(base_src: str, search: str, replace: str) -> Tuple[str, bool]
     return base_src, False
 
 
-def extract_slang_or_patch(base_src: str, text: str) -> Tuple[Optional[str], str]:
+def extract_shader_or_patch(base_src: str, text: str) -> Tuple[Optional[str], str, str]:
     """
-    Robustly extract Slang code from LLM output:
-      1. SEARCH/REPLACE patch blocks (exact or trimmed-line fuzzy match)
-      2. Any fenced code block containing a compute entry (`void main` or `[shader("compute")]`)
-      3. Bare unfenced Slang shader if it contains `[[vk::binding` and `void main`
+    Robustly extract Slang OR Vulkan 460 GLSL compute shader from LLM output.
+    Returns `(shader_src_or_none, lang: 'slang'|'glsl', extract_mode)`.
     """
-    # 1. SEARCH/REPLACE blocks (tolerant of marker counts & optional labels)
+    # 1. SEARCH/REPLACE blocks (only valid for Slang patching when base_src is Slang)
     pat = re.compile(
         r"<{4,}\s*SEARCH[^\n]*\n(.*?)\n={4,}[^\n]*\n(.*?)\n>{4,}\s*REPLACE",
         flags=re.DOTALL,
@@ -152,44 +147,62 @@ def extract_slang_or_patch(base_src: str, text: str) -> Tuple[Optional[str], str
             if ok:
                 applied += 1
         if applied > 0:
-            return out, f"patch({applied})"
+            lang = "glsl" if out.lstrip().startswith("#version ") else "slang"
+            return out, lang, f"patch({applied})"
 
-    # 2. Fenced code blocks (pick the last valid compute shader block!)
-    best_block: Optional[str] = None
-    for m in re.finditer(r"```[a-zA-Z0-9_+-]*\s*\n(.*?)```", text, flags=re.DOTALL):
-        body = m.group(1).strip()
-        if ("void main" in body or '[shader("compute")]' in body) and "RWStructuredBuffer" in body:
-            best_block = body + "\n"
+    # 2. Fenced code blocks (pick the last valid compute shader block — supports BOTH GLSL & Slang!)
+    best_block: Optional[Tuple[str, str]] = None
+    for m in re.finditer(r"```([a-zA-Z0-9_+-]*)\s*\n(.*?)```", text, flags=re.DOTALL):
+        tag = (m.group(1) or "").strip().lower()
+        body = m.group(2).strip()
+        if "#version " in body and "void main" in body and "binding" in body:
+            best_block = (body + "\n", "glsl")
+        elif ("void main" in body or '[shader("compute")]' in body) and ("RWStructuredBuffer" in body or "StructuredBuffer" in body):
+            best_block = (body + "\n", "slang")
+        elif tag in ("glsl", "comp") and "void main" in body:
+            best_block = (body + "\n", "glsl")
     if best_block is not None:
-        return best_block, "full"
+        return best_block[0], best_block[1], "full"
 
-    # 3. Bare shader fallback (model forgot backticks)
+    # 3. Bare shader fallback
+    if "#version " in text and "void main" in text:
+        idx = text.find("#version ")
+        end = text.rfind("}")
+        if idx != -1 and end > idx:
+            return text[idx : end + 1].strip() + "\n", "glsl", "bare"
     if "[[vk::binding" in text and "void main" in text:
         idx = text.find("static const float INFINITY")
         if idx == -1:
             idx = text.find("[[vk::binding")
         end = text.rfind("}")
         if idx != -1 and end > idx:
-            return text[idx : end + 1].strip() + "\n", "bare"
+            return text[idx : end + 1].strip() + "\n", "slang", "bare"
 
-    return None, "none"
+    return None, "slang", "none"
+
+
+def extract_slang_or_patch(base_src: str, text: str) -> Tuple[Optional[str], str]:
+    src, _lang, mode = extract_shader_or_patch(base_src, text)
+    return src, mode
 
 
 def call_agent(
     messages: List[Dict[str, str]],
     temperature: float = 0.25,
-    max_tokens: int = 3072,
+    max_tokens: int = 4096,
+    reasoning: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
     budget = load_budget()
     if budget["spent_usd"] >= BUDGET_USD:
         raise RuntimeError(f"Budget cap reached: ${budget['spent_usd']:.4f} >= ${BUDGET_USD:.2f}")
 
+    eff_max_tokens = max(max_tokens, 32768) if reasoning else max_tokens
     payload = {
         "model": ALLOWED_MODEL,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": max_tokens,
-        "reasoning": {"enabled": False},
+        "max_tokens": eff_max_tokens,
+        "reasoning": {"enabled": True, "effort": os.environ.get("VIBEJIT_REASONING_EFFORT", "minimal")} if reasoning else {"enabled": False},
     }
     req = urllib.request.Request(
         "https://openrouter.ai/api/v1/chat/completions",
@@ -202,7 +215,7 @@ def call_agent(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=180) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"OpenRouter HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:400]}") from e
@@ -235,21 +248,20 @@ def propose_fusion_plan(fg: FusionGraph) -> Dict[str, Any]:
     validated JSON directives (`fuse_inline`, `promote_slm`, `keep_global`, `rationale`).
     """
     valid_sigs = {t.template_sig for t in fg.templates}
+    hw = get_hardware_profile()
     sys_prompt = (
         "You are an expert ML compiler engineer optimizing a whole-graph LoopNest IR "
-        "(tinygrad rangeify `Ops.STAGE` graph) BEFORE kernel splitting for Intel Arc B580 "
-        "(Xe2, 20 cores, 456 GB/s GDDR6, 18 MB L2, 48 KB SLM per workgroup).\n"
+        f"(tinygrad rangeify `Ops.STAGE` graph) BEFORE kernel splitting for Vulkan 1.3 GPU: {hw.summary_line()}.\n"
         "You are given the deduplicated template summary of pre-split `Ops.STAGE` boundaries.\n"
         "Return ONLY a ```json``` block with:\n"
         "{\n"
         '  "rationale": "1-2 sentence fusion strategy",\n'
         '  "fuse_inline": ["sig1", ...],   // CAN_INLINE templates to aggressively inline-fuse\n'
         '  "promote_slm": ["sig2", ...],   // CAN_SLM templates to promote GLOBAL->LOCAL SLM\n'
-        '  "keep_global": ["sig3", ...]    // high-fanout heavy stages to keep materialized in L2/VRAM\n'
+        '  "keep_global": ["sig3", ...]    // high-fanout heavy stages to keep materialized in VRAM/L2\n'
         "}\n"
         "Rules: Only use exact `sig=` strings from the graph. Keep high-fanout matmul/conv outputs "
-        "materialized if cons >= 3 to avoid redundant O(N^3) recompute. Aggressively inline elementwise/epilogue "
-        "stages and promote small-SLM softmax/layernorm stages."
+        "materialized if cons >= 3 to avoid redundant O(N^3) recompute. Aggressively inline elementwise/epilogue stages."
     )
     user_msg = fg.to_compact_text(max_templates=32)
     text, meta = call_agent(
@@ -276,46 +288,224 @@ def propose_kernel_rewrite(
     round_idx: int,
     total_rounds: int,
     prev_feedback: str = "",
-) -> Tuple[Optional[str], int, str, Dict[str, Any], str]:
+    has_glslc: bool = True,
+    clean_ref_src: str = "",
+    clean_ref_grid: Optional[Tuple[int, int, int]] = None,
+) -> Tuple[Optional[str], str, int, Optional[Tuple[int, int, int]], str, Dict[str, Any], str]:
     """
-    Mode 2: Top-K Hot Kernel Xe2 Slang Rewrite Agent.
-    Returns `(cand_src_or_none, cand_sg, hypothesis, meta, extract_mode)`.
+    Mode 2: Top-K Hot Kernel GPU Micro-Kernel Rewrite Agent (GPU-agnostic + pluggable hardware template!).
+    Receives BOTH the clean un-mangled `NOOPT` mathematical specification (15-30 lines) AND the
+    current best tuned kernel, and may emit Slang OR Vulkan 460 GLSL with custom `grid` & workgroup size.
     """
-    sys_prompt = (
-        "You are an expert Intel Xe2 Slang/Vulkan compute kernel engineer optimizing a HOT bottleneck "
-        "kernel in `vibejit` (compiled with `slangc -target spirv -profile spirv_1_6 -O3` on Intel Arc B580 / Mesa ANV).\n"
-        "You MUST respond with:\n"
-        "1. A ```json``` block: {\"hypothesis\": \"1-line Xe2 optimization\", \"subgroup_size\": 16 or 32}\n"
-        "2. The COMPLETE optimized Slang compute shader inside a ```slang``` code fence (preferred, reliable!) "
-        "OR exact `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` blocks.\n"
-        "STRICT RULES:\n"
-        "- Preserve EXACT `[[vk::binding(i, 0)]] RWStructuredBuffer<...> name;` declarations & indices.\n"
-        "- Preserve `[shader(\"compute\")]`, `void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)`, "
-        "and `[numthreads(...)]` matching the dispatch grid (do NOT change `[numthreads(...)]` unless the shader "
-        "still covers the exact same global output elements!).\n"
-        "- Use real Xe2 optimizations: `WaveActiveSum`/`WaveActiveMax`, `groupshared` SLM tiling (+1/+4 bank padding), "
-        "register blocking, loop unrolling (`[unroll]`), hoisting invariant index math, eliminating redundant loads.\n"
-        "- Output MUST be numerically identical within 1e-3 (it is verified on real GPU buffers!).\n"
-        f"\n---\n{load_guides()}\n"
+    hw = get_hardware_profile()
+    sg_list = "/".join(str(s) for s in hw.subgroup_candidates)
+    coop_note = (
+        f"This device supports `GL_KHR_cooperative_matrix` ({hw.coop_m}x{hw.coop_n}x{hw.coop_k} fp16->fp32, subgroup_size={hw.coop_subgroup_size})!\n"
+        f"Exact working GLSL boilerplate:\n"
+        f"  #version 460\n  #pragma use_vulkan_memory_model\n"
+        f"  #extension GL_KHR_cooperative_matrix : enable\n  #extension GL_KHR_memory_scope_semantics : enable\n"
+        f"  #extension GL_KHR_shader_subgroup_basic : enable\n  #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable\n  #extension GL_EXT_shader_16bit_storage : enable\n"
+        f"  coopmat<float16_t, gl_ScopeSubgroup, {hw.coop_m}, {hw.coop_k}, gl_MatrixUseA> ma;\n"
+        f"  coopmat<float16_t, gl_ScopeSubgroup, {hw.coop_k}, {hw.coop_n}, gl_MatrixUseB> mb;\n"
+        f"  coopmat<float, gl_ScopeSubgroup, {hw.coop_m}, {hw.coop_n}, gl_MatrixUseAccumulator> acc;\n"
+        f"  (Stage fp32 inputs to `shared float16_t` RowMajor with `clamp(x, -65504.0, 65504.0)`, accumulate in fp32, verified at `atol=1e-2, rtol=1e-2`; set `subgroup_size: {hw.coop_subgroup_size}`!)\n"
+        if (hw.has_coop_matrix and hw.has_fp16 and hw.coop_m > 0)
+        else ""
     )
-    fb_block = f"\nPrevious round feedback:\n{prev_feedback}\n" if prev_feedback else ""
+    glsl_note = (
+        "You may output EITHER:\n"
+        "- A Vulkan 460 ```glsl``` shader (`#version 460`, compiled via `glslc -fshader-stage=compute --target-env=vulkan1.3 -O`) — "
+        "RECOMMENDED for clean SLM-tiled GEMM/Conv/Attention/Reduction rewrites (`layout(set=0, binding=0, std430) buffer Buf_0 { float d[]; } B0;`, "
+        "`shared float tile[...]`, `#extension GL_KHR_shader_subgroup_arithmetic : enable` for `subgroupAdd`), OR\n"
+        "- A ```slang``` shader (`slangc -target spirv -profile spirv_1_6 -O3`).\n"
+        f"{coop_note}"
+        "CRITICAL GLSL SYNTAX RULES (never make these mistakes!):\n"
+        "  1. ALWAYS give every SSBO buffer block a UNIQUE instance name: `layout(set=0, binding=0, std430) buffer Buf_0 { float d[]; } B0;` (access `B0.d[idx]`). NEVER omit the instance name `B0;`!\n"
+        "  2. NEVER use GLSL reserved keywords (`out`, `in`, `input`, `output`, `sample`, `filter`, `common`, `active`) as variable names! Use `out_val`, `acc`, `res`.\n"
+        "  3. `shared` arrays MUST be declared at GLOBAL scope (outside `void main()`), NEVER inside `main()`!\n"
+        "  4. Use `&&` / `||` for `bool` operations — NEVER `&` / `|` on `bool`!\n"
+        "  5. Add `#extension GL_KHR_shader_subgroup_arithmetic : enable` if using `subgroupAdd`/`subgroupMax`.\n"
+        "  6. Write COMPACT `for` loops (do NOT unroll 100 scalar lines — keep shaders concise, < 160 lines!).\n"
+        "  7. Keep your internal reasoning CONCISE (< 3000 tokens) — derive the exact algebra/tiling cleanly and emit the full ```json``` + shader immediately without over-deliberating.\n"
+        "  8. In GLSL, NEVER implicitly convert `uint` <-> `int` (always write `int(u)` or `uint(i)`, and match `0u`/`1u` literals to `uint`!).\n"
+        "  9. Total threads per workgroup `lx * ly * lz` MUST be `<= " + str(hw.max_wg_invocations) + "` and shared memory `<= " + str(hw.max_shared_bytes) + "` bytes.\n"
+        if has_glslc
+        else "Output a complete ```slang``` compute shader.\n"
+    )
+    tpl_text = load_guides()
+    tpl_section = f"\n---\nHardware Template (`{hw.template_name}`):\n{tpl_text}\n" if tpl_text else ""
+
+    sys_prompt = (
+        f"You are an expert Vulkan 1.3 GPU compute kernel engineer optimizing a hot ML kernel on:\n"
+        f"  Live Device: {hw.summary_line()}\n\n"
+        "Respond with:\n"
+        "1. A ```json``` block:\n"
+        "   {\n"
+        '     "hypothesis": "1-line bottleneck + algorithmic fix",\n'
+        f'     "subgroup_size": {sg_list},\n'
+        '     "grid": [gx, gy, gz]   // REQUIRED if you change workgroup tiling or parallelization!\n'
+        "   }\n"
+        "2. The COMPLETE optimized compute shader inside a ```glsl``` or ```slang``` fence.\n\n"
+        f"{glsl_note}\n"
+        "HIGHEST-IMPACT OPTIMIZATIONS:\n"
+        "- Read the CLEAN MATHEMATICAL REFERENCE SHADER first to see the exact tensor formula, strides, and bounds without unrolled clutter!\n"
+        "- Look for ALGEBRAIC SIMPLIFICATIONS of tinygrad's bitmask/modular padded-conv tricks (e.g., `(R*31+oh)>>5` and `&31` is just a 5x5 transposed conv over `kh=0..4, kw=0..4` with `dy_h = oh - kh` — transforming a tiny batched matmul into ONE coalesced `GL_KHR_cooperative_matrix` Implicit-GEMM with 30% fewer FLOPs!).\n"
+        "- When a kernel has few workgroups (< 64 WGs) doing long reductions (`K=1024`, `R=169`), parallelize the reduction across threads using `subgroupAdd` / SLM tree reduction AND split outputs across more workgroups for full GPU occupancy!\n"
+        "- Eliminate register spills (`float buf[72]` / `buf[100]`): keep per-thread live accumulators <= 16-32 floats.\n"
+        "- Fix non-coalesced warp loads: map `gl_LocalInvocationID.x` (`gtid.x`) to the contiguous stride-1 dimension; "
+        "if reducing along stride-1, use `subgroupAdd` + `shared` tree reduction!\n"
+        "- Use `shared` (SLM) tile reuse for Conv/GEMM/Attention with bank-conflict padding (+1/+4 floats) and 4x4 or 4x2 register blocking.\n"
+        "- Preserve EXACT `set=0, binding=0..N-1` buffer order and element types, entry `main`, and numerical accuracy (`atol=1e-3, rtol=1e-3`).\n"
+        f"{tpl_section}"
+    )
+    fb_block = f"\nPrevious rounds feedback (FIX ERRORS / BUILD ON WINS):\n{prev_feedback}\n" if prev_feedback else ""
+    ref_block = ""
+    if clean_ref_src and len(clean_ref_src) < 6000:
+        ref_block = (
+            f"\nCLEAN MATHEMATICAL REFERENCE (un-tiled NOOPT spec, exact ground-truth formula, grid={clean_ref_grid}):\n"
+            f"```slang\n{clean_ref_src}\n```\n"
+        )
+    # Trim huge 300+ line unrolled current shader if we already provided the clean mathematical reference!
+    src_lang = "glsl" if slang_src.lstrip().startswith("#version ") else "slang"
+    shown_curr = slang_src
+    if ref_block and len(slang_src.splitlines()) > 120:
+        shown_curr = "\n".join(slang_src.splitlines()[:80]) + f"\n// ... ({len(slang_src.splitlines())} lines total — see CLEAN MATHEMATICAL REFERENCE above for exact formula)\n"
+
     user_msg = (
         f"Hot Kernel `{ir.name}` | Round {round_idx}/{total_rounds} | "
-        f"Best so far: {best_us:.2f} us (baseline: {base_us:.2f} us)\n\n"
-        f"LoopNest IR:\n```\n{ir.to_text(time_us=best_us)}\n```\n"
+        f"Current Best: {best_us:.1f} us (baseline: {base_us:.1f} us)\n\n"
+        f"LoopNest IR & Diagnosis:\n```\n{ir.to_text(time_us=best_us)}\n```\n"
+        f"{ref_block}"
         f"{fb_block}\n"
-        f"Current best Slang source:\n```slang\n{slang_src}\n```\n"
-        "Emit ```json``` + a faster, numerically verified ```slang``` shader."
+        f"Current best shader (grid={ir.grid}, wg={ir.schedule.workgroup_size}, sg={ir.schedule.subgroup_size}):\n"
+        f"```{src_lang}\n{shown_curr}\n```\n"
+        "Derive the exact index formula from the CLEAN MATHEMATICAL REFERENCE and emit ```json``` + a MUCH FASTER, compact, verified ```glsl``` or ```slang``` shader!"
     )
+    use_reasoning = os.environ.get("VIBEJIT_REASONING", "1") != "0"
     text, meta = call_agent(
         [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
         temperature=0.25,
-        max_tokens=3072,
+        max_tokens=32768 if use_reasoning else 8192,
+        reasoning=use_reasoning,
     )
     obj = extract_json(text) or {}
-    hyp = str(obj.get("hypothesis", ""))[:200]
+    hyp = str(obj.get("hypothesis", ""))[:220]
     cand_sg = int(obj.get("subgroup_size") or ir.schedule.subgroup_size)
-    if cand_sg not in (16, 32):
+    if cand_sg not in hw.subgroup_candidates:
         cand_sg = ir.schedule.subgroup_size
-    cand_src, mode = extract_slang_or_patch(slang_src, text)
-    return cand_src, cand_sg, hyp, meta, mode
+    cand_grid: Optional[Tuple[int, int, int]] = None
+    raw_grid = obj.get("grid")
+    if isinstance(raw_grid, (list, tuple)) and len(raw_grid) >= 1:
+        try:
+            gx = max(1, int(raw_grid[0]))
+            gy = max(1, int(raw_grid[1])) if len(raw_grid) > 1 else 1
+            gz = max(1, int(raw_grid[2])) if len(raw_grid) > 2 else 1
+            if gx <= 65535 and gy <= 65535 and gz <= 65535 and (gx * gy * gz) <= 4_000_000:
+                cand_grid = (gx, gy, gz)
+        except Exception:
+            cand_grid = None
+    cand_src, lang, mode = extract_shader_or_patch(slang_src, text)
+    return cand_src, lang, cand_sg, cand_grid, hyp, meta, mode
+
+
+def repair_shader_compile_error(
+    broken_src: str,
+    lang: str,
+    compile_err: str,
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """
+    Fast non-reasoning (3s, ~$0.0003) surgical compile-error repair for an agent-generated shader.
+    Fixes GLSL/Slang syntax/type errors (e.g. uint<->int casts, reserved keywords, missing braces)
+    without burning another full reasoning round!
+    """
+    sys_prompt = (
+        f"You are a fast {lang.upper()} syntax/type repair tool. "
+        "Fix ONLY the compiler error(s) in the provided shader while preserving its EXACT algorithm, bindings, grid, and workgroup size. "
+        f"Return ONLY the complete fixed shader inside a ```{lang}``` fence."
+    )
+    user_msg = (
+        f"Compiler error:\n```\n{compile_err[:1200]}\n```\n\n"
+        f"Shader to fix:\n```{lang}\n{broken_src}\n```"
+    )
+    text, meta = call_agent(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+        temperature=0.1,
+        max_tokens=8192,
+        reasoning=False,
+    )
+    fixed_src, _flang, _mode = extract_shader_or_patch(broken_src, text)
+    return fixed_src, meta
+
+
+def propose_megakernel_fusion(
+    region: Any,
+    mega_src: str,
+    unfused_us: float,
+    mega_us: float,
+) -> Tuple[Optional[str], str, int, Optional[Tuple[int, int, int]], str, Dict[str, Any]]:
+    """
+    Mode 3: LLM Cross-Stage Fusion INSIDE a Persistent Megakernel.
+    Given a verified multi-stage persistent megakernel shader + list of region-internal intermediate
+    buffers (dead after the region!), asks the LLM to eliminate `grid_barrier()` and global memory
+    round-trips by fusing consecutive stages directly in `shared`/`groupshared` memory or registers.
+    """
+    hw = get_hardware_profile()
+    sg_list = "/".join(str(s) for s in hw.subgroup_candidates)
+    tpl_text = load_guides()
+    tpl_section = f"\n---\nHardware Template (`{hw.template_name}`):\n{tpl_text}\n" if tpl_text else ""
+
+    internal_list = sorted(region.internal_buf_indices)
+    out_list = sorted(set(region.output_buf_indices) - set(region.internal_buf_indices))
+    sys_prompt = (
+        f"You are an expert GPU megakernel compiler engineer optimizing a multi-stage persistent Vulkan 1.3 "
+        f"megakernel on:\n  Live Device: {hw.summary_line()}\n\n"
+        "The input shader executes multiple sequential stages separated by `grid_barrier(...)` and "
+        "passes intermediate tensors through global `mbuf_*` storage buffers.\n"
+        "Your goal: **TRUE CROSS-STAGE FUSION** — keep dead region-internal intermediate buffers "
+        f"`mbuf_{internal_list}` in registers or `shared`/`groupshared` SLM (<= {hw.max_shared_bytes} B) "
+        "so you can ELIMINATE `grid_barrier` stalls and global VRAM round-trips!\n"
+        "Respond with:\n"
+        "1. ```json```: {\"hypothesis\": \"...\", \"subgroup_size\": " + sg_list + ", \"grid\": [gx, gy, gz]}\n"
+        "2. Complete optimized ```slang``` or ```glsl``` shader.\n"
+        "STRICT RULES:\n"
+        "- Keep ALL `[[vk::binding(0..N, 0)]]` / `layout(set=0, binding=0..N)` declarations in exact order "
+        "(even if an internal buffer becomes unused, keep its binding slot declared!).\n"
+        "- If you remove ALL `grid_barrier` calls, you may switch to a normal non-persistent grid `[gx, gy, gz]` "
+        "for full GPU occupancy!\n"
+        "- All live output buffers " + str([f"mbuf_{i}" for i in out_list]) + " MUST match within `atol=1e-3, rtol=1e-3`.\n"
+        f"{tpl_section}"
+    )
+    user_msg = (
+        f"Megakernel `{region.region_id}` | kind={region.kind} | "
+        f"stages={sum(len(w) for w in region.waves)} | waves={len(region.waves)} | "
+        f"unfused={unfused_us:.1f}us -> current_mega={mega_us:.1f}us\n"
+        f"Dead internal intermediate buffers (SAFE to eliminate/keep in SLM/regs!): {[f'mbuf_{i}' for i in internal_list]}\n"
+        f"Live output buffers (MUST stay exact!): {[f'mbuf_{i}' for i in out_list]}\n\n"
+        f"Current megakernel Slang source:\n```slang\n{mega_src[:12000]}\n```\n"
+        "Fuse stages across barriers into SLM/registers and emit ```json``` + ```slang``` or ```glsl```!"
+    )
+    use_reasoning = os.environ.get("VIBEJIT_REASONING", "1") != "0"
+    text, meta = call_agent(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+        temperature=0.25,
+        max_tokens=32768 if use_reasoning else 8192,
+        reasoning=use_reasoning,
+    )
+    obj = extract_json(text) or {}
+    hyp = str(obj.get("hypothesis", ""))[:220]
+    cand_sg = int(obj.get("subgroup_size") or hw.default_subgroup_size)
+    if cand_sg not in hw.subgroup_candidates:
+        cand_sg = hw.default_subgroup_size
+    cand_grid: Optional[Tuple[int, int, int]] = None
+    raw_grid = obj.get("grid")
+    if isinstance(raw_grid, (list, tuple)) and len(raw_grid) >= 1:
+        try:
+            gx = max(1, int(raw_grid[0]))
+            gy = max(1, int(raw_grid[1])) if len(raw_grid) > 1 else 1
+            gz = max(1, int(raw_grid[2])) if len(raw_grid) > 2 else 1
+            if gx <= 65535 and gy <= 65535 and gz <= 65535:
+                cand_grid = (gx, gy, gz)
+        except Exception:
+            cand_grid = None
+    cand_src, lang, _mode = extract_shader_or_patch(mega_src, text)
+    return cand_src, lang, cand_sg, cand_grid, hyp, meta

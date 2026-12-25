@@ -182,27 +182,24 @@ class KernelLoopNest:
         return max(1, int(w[0]) * int(w[1] if len(w) > 1 else 1) * int(w[2] if len(w) > 2 else 1))
 
     def diagnosis(self, time_us: Optional[float] = None) -> str:
-        """Compute concrete Intel Arc B580 (Xe2) hardware bottleneck diagnosis."""
+        """Compute GPU-agnostic bottleneck diagnosis using live queried Vulkan limits."""
+        from .hw import get_hardware_profile
+        hw = get_hardware_profile()
         wgs = self.workgroup_count()
         thr = self.threads_per_wg()
         ai = self.arithmetic_intensity()
-        parts = [f"wgs={wgs} (20 Xe2 cores)", f"wg_threads={thr}", f"AI={ai:.2f} F/B"]
-        if wgs < 40:
-            parts.append("LOW_OCCUPANCY(<2 WG/core)")
-        if thr < 32:
-            parts.append("UNDERFILLED_WAVE(<32 thr/WG)")
+        parts = [f"wgs={wgs}", f"wg_threads={thr}", f"sg={self.schedule.subgroup_size}", f"AI={ai:.2f} F/B"]
+        if wgs < 32:
+            parts.append("LOW_OCCUPANCY")
+        if thr < hw.default_subgroup_size or (thr % min(hw.subgroup_candidates) != 0):
+            parts.append(f"UNDERFILLED_WAVE(sg={hw.default_subgroup_size})")
         if time_us and time_us > 0:
             sec = time_us * 1e-6
             gbs = (self.bytes_moved / sec) / 1e9 if self.bytes_moved > 0 else 0.0
             gf = (self.flops / sec) / 1e9 if self.flops > 0 else 0.0
-            bw_sol = (gbs / 456.0) * 100.0
-            comp_sol = (gf / 12600.0) * 100.0
-            parts.append(f"BW={gbs:.1f}GB/s({bw_sol:.1f}% SOL)")
-            parts.append(f"FP32={gf:.1f}GF/s({comp_sol:.1f}% SOL)")
-            if ai < 12.0:
-                parts.append("MEM_BOUND")
-            else:
-                parts.append("COMPUTE_BOUND")
+            parts.append(f"BW={gbs:.1f}GB/s")
+            parts.append(f"FP32={gf:.1f}GF/s")
+            parts.append("MEM_BOUND" if ai < 12.0 else "COMPUTE_BOUND")
         return " | ".join(parts)
 
     def to_text(self, time_us: Optional[float] = None) -> str:
