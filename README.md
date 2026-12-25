@@ -1,14 +1,29 @@
 # vibejit
 
-Incremental, cached auto-explore + LLM-guided kernel optimizer (LoopStack IR + Vulkan 1.3 / Slang / Xe2 XMX DPAS) with a drop-in `DEV=VIBEJIT-CL` backend for **tinygrad** (`@TinyJit`, inference & training) and a live Rust `egui` optimization viewer.
+Native **Vulkan 1.3 + Slang + LoopStack IR** optimizer and `tinygrad` device (`DEV=VIBEJIT-VK`), with automated Xe2 subgroup tuning (`VK_EXT_subgroup_size_control`), incremental **DeepSeek V4.1 Flash 1214** agent optimization, a persistent SHA-256 cache, a single-line `stderr` TUI, and a Nix-built Rust `egui` optimization graph viewer.
 
-> **Recommended model:** `deepseek/deepseek-v4.1-flash-1214` (OpenRouter) — fast, ~\$0.05/1M input & \$0.32/1M output (\$0.002/1M cached). Our full 9-kernel Llama-3 + XMX DPAS runs cost **< \$0.05 total**.
+> **Recommended model:** `deepseek/deepseek-v4.1-flash-1214` (OpenRouter) — fast, ~\$0.05/1M input & \$0.32/1M output (\$0.002/1M cached).
+
+---
+
+## Architecture
+
+```text
+runtime/vk_lib.c        In-process Vulkan 1.3 runtime (libvibejit_vk.so, GPU timestamps, SIMD16/32)
+vibejit/ir.py           Unified LoopStackIR + LoopNestSchedule (tile, vec, slm, fusion, buffer_plan, xmx)
+vibejit/compiler.py     SHA-256 cached Slang -> SPIR-V 1.6 compiler (Nix-store safe)
+vibejit/agent.py        Locked DeepSeek V4.1 Flash 1214 client + SEARCH/REPLACE patch mode
+vibejit/optimizer.py    Unified auto (SIMD16/32) + agent optimizer + TUI + viewer export
+vibejit/device.py       Native DEV=VIBEJIT-VK tinygrad Device (Slang emitter, zero CL/Dawn)
+vibejit/cache.py        Persistent kernel + SPIR-V cache
+vibejit/tui.py          Single-line persistent stderr TUI
+viewer/                 Rust egui optimization graph viewer (built via flake.nix)
+docs/                   Xe2 hardware optimization guides (prompt-cached)
+```
 
 ---
 
 ## Use in your project's `flake.nix`
-
-Add `vibejit` as a flake input and include it in your `devShell` (or `PYTHONPATH`) instead of vanilla `python3Packages.tinygrad`:
 
 ```nix
 {
@@ -21,65 +36,45 @@ Add `vibejit` as a flake input and include it in your `devShell` (or `PYTHONPATH
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      py = pkgs.python3.withPackages (ps: with ps; [
-        numpy
-        # tinygrad comes from your fork with the 2-line hook in vibejit/README.md
-      ]);
     in {
       devShells.${system}.default = pkgs.mkShell {
         packages = [
-          py
           pkgs.shader-slang
-          pkgs.shaderc
           pkgs.vulkan-loader
+          vibejit.packages.${system}.vk-lib
           vibejit.packages.${system}.viewer
+          (pkgs.python3.withPackages (ps: with ps; [ tinygrad numpy ]))
         ];
         shellHook = ''
           export PYTHONPATH="${vibejit}:$PYTHONPATH"
+          export VIBEJIT_VK_LIB="${vibejit.packages.${system}.vk-lib}/lib/libvibejit_vk.so"
+          export DEV=VIBEJIT-VK
         '';
       };
     };
 }
 ```
 
-Then drop this zero-fork monkey-patch at the top of your script (no tinygrad fork needed):
+At the top of your Python script:
 
 ```python
-import tinygrad.codegen.opt.search as tg_search
-from vibejit import is_vibejit_enabled, register_vibejit_device, vibejit_beam_replacement
-
-if is_vibejit_enabled():
-    register_vibejit_device()
-    tg_search.beam_search = lambda s, rawbufs, var_vals, amt, allow_test_size=True, disable_cache=0: \
-        vibejit_beam_replacement(s, rawbufs, amt, allow_test_size, disable_cache, var_vals=var_vals)
+from vibejit import register_vibejit_device
+register_vibejit_device()
 ```
 
 ---
 
-## Env vars for tinygrad
+## Env vars
 
 ```bash
+export DEV=VIBEJIT-VK                      # native Vulkan 1.3 + Slang tinygrad device
 export OPENROUTER_API_KEY="sk-or-v1-..."   # required when VIBEJIT_AGENT=1
 export VIBEJIT_BUDGET_USD=1.00             # spend cap in USD (default: 1.00)
-export DEV=VIBEJIT-CL                      # enable vibejit instead of BEAM
-export BEAM=1                              # triggers tinygrad's beam_search() hook
-export VIBEJIT_AUTO=1                      # fast workgroup/schedule sweep (default: 1)
-export VIBEJIT_AGENT=1                     # incremental LLM rewrites (default: 0)
-export VIBEJIT_TUI=1                       # stderr progress bar, sparkline, cost (default: 1)
-export VIBEJIT_VIEWER=1                    # auto-open the Rust egui viewer (default: 0)
-```
-
----
-
-## Quick CLI (standalone)
-
-```bash
-python3 run.py probe           # inspect GPU & XMX cooperative matrix shapes
-python3 run.py verify          # verify all 9 Llama-3 kernels
-python3 run.py explore         # automated LoopNest sweep
-python3 run.py agent           # DeepSeek V4.1 Flash 1214 optimization loop
-python3 src/slang_kernels.py   # Slang v2026 -> SPIR-V 1.6 kernels
-python3 src/q4_gemv.py         # Q4_0 dequant-fused GEMV
-python3 src/megakernel.py      # 1-dispatch persistent decode megakernel
-./viewer/run.sh                # launch Rust egui optimization graph viewer
+export VIBEJIT_AUTO=1                      # SIMD16/32 auto-sweep (default: 1)
+export VIBEJIT_AGENT=1                     # DeepSeek V4.1 Flash 1214 rewrites (default: 0)
+export VIBEJIT_AGENT_ROUNDS=1              # rounds per heavy kernel (default: 1)
+export VIBEJIT_MIN_US=15.0                 # skip agent on kernels faster than this (default: 15 us)
+export VIBEJIT_TUI=1                       # single-line stderr TUI (default: 1)
+export VIBEJIT_VIEWER=1                    # auto-launch loopnest-viewer (default: 0)
+export VIBEJIT_VERBOSE=0                   # show cache hits in stderr (default: 0)
 ```

@@ -24,7 +24,7 @@
       vkLibPkg = pkgs.stdenv.mkDerivation {
         pname = "libvibejit-vk";
         version = "0.1.0";
-        src = ./src;
+        src = ./runtime;
         nativeBuildInputs = [ pkgs.clang ];
         buildInputs = [ pkgs.vulkan-headers pkgs.vulkan-loader ];
         buildPhase = ''

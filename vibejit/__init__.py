@@ -1,18 +1,27 @@
 """
-VIBEJIT-CL: Drop-in tinygrad Device & BEAM/TinyJit replacement backed by
-LoopNest-Xe2's incremental cached auto-explore + DeepSeek V4.1 Flash 1214 agent pipeline.
-
-Works for BOTH inference and training (forward + backward autograd kernels).
+vibejit: Native Vulkan 1.3 + Slang + LoopStack IR optimizer & tinygrad device (`DEV=VIBEJIT-VK`).
 """
+from .ir import BufferSpec, LoopAxis, LoopNestSchedule, LoopStackIR, extract_loopstack_ir
+from .compiler import compile_slang_to_spv
 from .cache import VibeJitCache, kernel_fingerprint
-from .optimizer_hook import vibejit_optimize_program, vibejit_beam_replacement
-from .device import register_vibejit_device, is_vibejit_enabled
+from .agent import ALLOWED_MODEL, BUDGET_USD, call_agent, load_budget
+from .optimizer import optimize_slang_kernel
+from .device import is_vibejit_enabled, register_vibejit_device
 
 __all__ = [
+    "BufferSpec",
+    "LoopAxis",
+    "LoopNestSchedule",
+    "LoopStackIR",
+    "extract_loopstack_ir",
+    "compile_slang_to_spv",
     "VibeJitCache",
     "kernel_fingerprint",
-    "vibejit_optimize_program",
-    "vibejit_beam_replacement",
-    "register_vibejit_device",
+    "ALLOWED_MODEL",
+    "BUDGET_USD",
+    "call_agent",
+    "load_budget",
+    "optimize_slang_kernel",
     "is_vibejit_enabled",
+    "register_vibejit_device",
 ]
