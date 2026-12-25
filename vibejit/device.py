@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
-from .compiler import ROOT, compile_slang_to_spv
+from .compiler import ROOT, compile_slang_to_spv, lookup_slang_for_spv
 from .optimizer import optimize_slang_kernel
 
 _LIB: Optional[ctypes.CDLL] = None
@@ -195,7 +195,8 @@ if _HAS_TINYGRAD:
             self.dev = dev
             self.name = getattr(obj, "name", "vk_kernel")
             self.spv = obj.lib if hasattr(obj, "lib") else bytes(obj)
-            self.src = _SPV_TO_SLANG.get(hashlib.sha256(self.spv).hexdigest()[:24], "")
+            spv_hash = hashlib.sha256(self.spv).hexdigest()[:24]
+            self.src = _SPV_TO_SLANG.get(spv_hash) or lookup_slang_for_spv(self.spv)
             self.lib = _get_lib()
             self.pipe = None
             self.nbufs = -1

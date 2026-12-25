@@ -58,7 +58,15 @@ def compile_slang_to_spv(
     key = hashlib.sha256(f"{profile}:O{opt_level}:{entry}:{slang_src}".encode("utf-8")).hexdigest()[:24]
     cached_spv = SPV_CACHE_DIR / f"slang_{key}.spv"
     if cached_spv.exists():
-        return True, cached_spv.read_bytes(), "cache_hit", (time.perf_counter() - t0) * 1000.0
+        spv_bytes = cached_spv.read_bytes()
+        try:
+            spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
+            by_spv = SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang"
+            if not by_spv.exists():
+                by_spv.write_text(slang_src, encoding="utf-8")
+        except OSError:
+            pass
+        return True, spv_bytes, "cache_hit", (time.perf_counter() - t0) * 1000.0
 
     with tempfile.TemporaryDirectory(prefix="vj_slang_") as td:
         tdir = Path(td)
@@ -83,6 +91,20 @@ def compile_slang_to_spv(
 
     try:
         cached_spv.write_bytes(spv_bytes)
+        spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
+        (SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang").write_text(slang_src, encoding="utf-8")
     except OSError:
         pass
     return True, spv_bytes, "ok", elapsed_ms
+
+
+def lookup_slang_for_spv(spv_bytes: bytes) -> str:
+    """Resolve Slang source from SPIR-V bytes across multiprocessing.Pool workers."""
+    spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
+    p = SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang"
+    if p.exists():
+        try:
+            return p.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    return ""
