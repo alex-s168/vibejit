@@ -144,6 +144,8 @@ class VibeJitTUI:
     def finish(self, winner: str, speedup: float, cache_hit: bool = False) -> None:
         if not self.enabled:
             return
+        if cache_hit and os.environ.get("VIBEJIT_VERBOSE", "0") != "1":
+            return
         elapsed = time.perf_counter() - self.t_start
         tag = "HIT" if cache_hit else f"DONE {elapsed:.1f}s"
         best_str = f"{self.best_us:.2f}us" if self.best_us is not None else "-"
@@ -152,11 +154,8 @@ class VibeJitTUI:
             f"[VIBEJIT] {self.kernel_name:12s} {tag} | {winner} ({best_str}, {speedup:.2f}x) "
             f"| spd {spark} | run ${self.run_cost_usd:.5f} (tot ${self.total_cost_usd:.4f}/${self.budget_limit_usd:.2f})"
         )
-        if self.is_tty and os.environ.get("VIBEJIT_TUI_NEWLINE", "0") != "1":
-            global _PERSIST_ACTIVE
-            _ensure_atexit_newline()
-            _PERSIST_ACTIVE = True
-            sys.stderr.write(f"\r\x1b[2K{_clamp_line(line)}")
+        if self.is_tty:
+            sys.stderr.write(f"\r\x1b[2K{_clamp_line(line)}\n")
         else:
-            sys.stderr.write(("\n" if self.is_tty else "") + line + "\n")
+            sys.stderr.write(line + "\n")
         sys.stderr.flush()

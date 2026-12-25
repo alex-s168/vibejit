@@ -323,8 +323,13 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
     var_vals = var_vals or {}
     cache = VibeJitCache()
     ast_arg = getattr(getattr(k, "ast", None), "arg", None)
-    name = getattr(ast_arg, "name", None) or getattr(k, "name", None) or "tg_kernel"
-    name = str(name)
+    ast_key = str(getattr(getattr(k, "ast", None), "key", "")) or str(id(k))
+    raw_name = getattr(ast_arg, "name", None) or getattr(k, "name", None) or ""
+    if not raw_name or raw_name == "test":
+        import hashlib
+        name = "k_" + hashlib.sha256(ast_key.encode("utf-8")).hexdigest()[:6]
+    else:
+        name = str(raw_name)
     tui_enabled = os.environ.get("VIBEJIT_TUI", "1") != "0"
 
     try:
@@ -333,7 +338,6 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
         return k
 
     # Fast cache check keyed by AST
-    ast_key = str(getattr(getattr(k, "ast", None), "key", "")) or name
     key = kernel_fingerprint(ast_key, (amt,), None, name=name)
     _print_config_banner()
     maybe_launch_viewer()
@@ -347,7 +351,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
                 t.best_us = hit.get("best_us")
                 t.total_cost_usd = b.get("spent_usd", 0.0)
                 t.finish(hit.get("winner", "cache"), hit.get("speedup", 1.0), cache_hit=True)
-            # Re-apply cached opt actions if available
+            # Instant replay via saved opt objects/indices (zero full search!)
             try:
                 ret = k.copy()
                 for opt_idx in hit.get("opt_indices", []):
@@ -391,13 +395,15 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
     max_cands = max(1, min(len(actions), int(os.environ.get("VIBEJIT_MAX_CANDS", str(max(8, amt * 4))))))
     actions = actions[:max_cands]
 
-    tui = VibeJitTUI(name, 1 + len(actions), HARD_BUDGET_USD, enabled=tui_enabled)
+    use_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
+    agent_rounds = int(os.environ.get("VIBEJIT_AGENT_ROUNDS", "2")) if use_agent else 0
+    tui = VibeJitTUI(name, 1 + len(actions) + agent_rounds, HARD_BUDGET_USD, enabled=tui_enabled)
     tui.total_cost_usd = load_budget().get("spent_usd", 0.0)
     tui.update("base", True, base_us)
 
     best_sched = k
     best_us = base_us
-    best_idx: Optional[int] = None
+    best_opt_chain: List[int] = []
     winner = "base"
     trials: List[Dict[str, Any]] = [{"stage": "base", "time_us": round(base_us, 3), "ok": True}]
 
@@ -429,8 +435,96 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
         if is_best:
             best_us = t_us
             best_sched = cand_sched
-            best_idx = idx
+            best_opt_chain = [idx]
             winner = f"opt{act_id}"
+
+    # Stage B: Expert-guided DeepSeek V4.1 Flash 1214 multi-step LoopNest schedule search!
+    if use_agent and agent_rounds > 0:
+        tricks = _load_tricks_doc()
+        sys_prompt = (
+            "You are an expert GPU compiler engineer guiding **tinygrad** `Scheduler` optimizations "
+            "(`LOCAL`, `UPCAST`, `UNROLL`, `GROUP`, `TC`) for Intel Arc B580 (Xe2).\n"
+            "Given the current best kernel timing and the list of legal next actions, pick **up to 3 promising action indices** "
+            "to try next as JSON:\n"
+            "```json\n{\"hypothesis\": \"1-line Xe2 reason\", \"pick_indices\": [0, 4, 7]}\n```\n"
+            f"\n---\n{tricks}\n"
+        )
+        for r in range(1, agent_rounds + 1):
+            t0 = time.time()
+            try:
+                next_acts = list(tg_search.get_kernel_actions(best_sched, include_0=False).items())
+            except Exception:
+                break
+            if not next_acts:
+                break
+            act_summary = "\n".join(
+                f"  [{i}] act_id={aid} | {str(getattr(sc, 'applied_opts', [])[-1:] or '')[:80]}"
+                for i, (aid, sc) in enumerate(next_acts[:48])
+            )
+            user_msg = (
+                f"Kernel `{name}` | Round {r}/{agent_rounds} | Best: {best_us:.2f} us (base {base_us:.2f} us, "
+                f"{base_us/max(best_us,1e-6):.2f}x) | applied={len(getattr(best_sched, 'applied_opts', []))}\n"
+                f"Legal next actions:\n{act_summary}\n"
+                "Pick up to 3 indices most likely to beat the current best on Intel Arc B580 (Xe2)!"
+            )
+            try:
+                text, meta = call_openrouter(
+                    [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+                    model=ALLOWED_MODEL, temperature=0.3, max_tokens=512,
+                )
+            except Exception as e:
+                tui.update(f"agent-r{r}", False, None, note=str(e)[:28])
+                trials.append({"stage": f"agent-r{r}", "ok": False, "error": str(e)[:120]})
+                break
+
+            obj = _extract_json(text) or {}
+            picks = [int(x) for x in (obj.get("pick_indices") or []) if isinstance(x, (int, float)) and 0 <= int(x) < len(next_acts)][:3]
+            hyp = str(obj.get("hypothesis", ""))
+            cost = float(meta.get("cost_usd", 0.0))
+            tot_cost = float(meta.get("total_spent_usd", tui.total_cost_usd))
+
+            round_best_us = best_us
+            round_best_sched = best_sched
+            round_best_idx: Optional[int] = None
+            for p_idx in picks:
+                aid, cand_sc = next_acts[p_idx]
+                try:
+                    _, comp = tg_search._try_compile((1000 + r * 10 + p_idx, cand_sc))
+                    if comp is None:
+                        continue
+                    c_prg, _ = comp
+                    tms = tg_search._time_program(
+                        c_prg, var_vals, rawbufs_alloc,
+                        early_stop=(round_best_us / 1e6) * 2.5,
+                        allow_test_size=allow_test_size, cnt=3,
+                    )
+                    t_us = min(tms) * 1e6
+                    if t_us < round_best_us:
+                        round_best_us = t_us
+                        round_best_sched = cand_sc
+                        round_best_idx = p_idx
+                except Exception:
+                    continue
+
+            improved = round_best_idx is not None and round_best_us < best_us
+            trials.append({
+                "stage": f"agent-r{r}",
+                "ok": True,
+                "time_us": round(round_best_us, 3),
+                "hypothesis": hyp,
+                "cost_usd": cost,
+                "elapsed_s": round(time.time() - t0, 2),
+            })
+            tui.update(
+                f"agent-r{r}", True, round_best_us,
+                run_cost_usd=cost, total_cost_usd=tot_cost,
+                note="*BEST*" if improved else hyp[:28],
+            )
+            if improved and round_best_idx is not None:
+                best_us = round_best_us
+                best_sched = round_best_sched
+                best_opt_chain.append(round_best_idx)
+                winner = f"agent-r{r}"
 
     speedup = round(base_us / max(best_us, 1e-6), 3)
     tui.finish(winner, speedup, cache_hit=False)
@@ -444,10 +538,11 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
         "best_us": round(best_us, 3),
         "speedup": speedup,
         "winner": winner,
-        "opt_indices": [best_idx] if best_idx is not None else [],
+        "opt_indices": best_opt_chain,
         "best_gws": [],
         "best_lws": None,
         "best_src": "",
+        "run_cost_usd": round(tui.run_cost_usd, 8),
         "trials": trials,
     }
     cache.put(key, entry)
