@@ -231,6 +231,8 @@ if _HAS_TINYGRAD:
             body_lines = [ln for ln in kernel if "shared " not in ln and "groupshared " not in ln]
 
             lines = [
+                "static const float INFINITY = asfloat(0x7f800000u);",
+                "static const float NAN = asfloat(0x7fc00000u);",
                 *decls,
                 *shared_lines,
                 '[shader("compute")]',
