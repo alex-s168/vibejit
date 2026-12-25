@@ -80,22 +80,11 @@ register_vibejit_device()
 
 ### Env vars
 
+Everything (pre-split LoopNest fusion, Split-K, live Vulkan hardware probing, Universal `VK_KHR_cooperative_matrix`, parametric auto-tuning, automatic horizontal & persistent megakernels, and incremental disk caching) is **automatic by default** — zero tuning flags needed:
+
 ```bash
 export DEV=VIBEJIT-VK                      # native Vulkan 1.3 tinygrad device
-export VIBEJIT_HW_TEMPLATE=auto            # hardware template override (e.g. xe2, generic_vulkan)
-export VIBEJIT_FUSE=1                      # pre-split LoopNest Ops.STAGE fusion (default: 1)
-export VIBEJIT_SPLITK=1                    # occupancy-aware Split-K for starved reductions (default: 1)
-export VIBEJIT_COOPMAT=1                   # automatic VK_KHR_cooperative_matrix lowering (default: 1)
-export VIBEJIT_MEGAKERNEL=1                # automatic horizontal & persistent megakernels (default: 1)
-export VIBEJIT_AUTO=1                      # verified parametric LoopNest auto-tuning (default: 1)
-export VIBEJIT_AUTO_TRIALS=10              # max schedule trials per hot kernel (default: 10)
-export VIBEJIT_TOP_K=28                    # max unique hot kernels to tune (default: 28)
-export VIBEJIT_AGENT=0                     # enable verified reasoning LLM agent rewrites (default: 0)
-export VIBEJIT_REASONING=1                 # enable reasoning when VIBEJIT_AGENT=1 (default: 1)
-export VIBEJIT_REASONING_EFFORT=minimal    # reasoning effort: minimal | low | medium (default: minimal)
-export VIBEJIT_AGENT_TOP_K=6               # max hottest kernels sent to agent (default: 6)
-export VIBEJIT_AGENT_ROUNDS=2              # max verified agent rounds per hot kernel (default: 2)
-export VIBEJIT_BUDGET_USD=1.00             # OpenRouter spend cap (default: 1.00)
-export VIBEJIT_TUI=1                       # single-line stderr TUI (default: 1)
-export VIBEJIT_VIEWER=0                    # auto-launch loopnest-viewer (default: 0)
+export VIBEJIT_AGENT=1                     # optional: incremental Reasoning GPU Agent (needs OPENROUTER_API_KEY)
+export VIBEJIT_BUDGET_USD=1.00             # optional: OpenRouter spend cap when VIBEJIT_AGENT=1 (default: 1.00)
+export VIBEJIT_CACHE_DIR=.vibejit/cache    # optional: persistent incremental cache directory
 ```

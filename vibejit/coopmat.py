@@ -432,8 +432,7 @@ def extract_contraction(preopt_ast: Any) -> Optional[ContractionSpec]:
     except Exception:
         return None
 
-    min_flops = float(os.environ.get("VIBEJIT_COOPMAT_MIN_FLOPS", "2e7"))
-    if M < 8 or N < 8 or K < 16 or (2 * B * M * N * K) < min_flops:
+    if M < 8 or N < 8 or K < 16 or (2 * B * M * N * K) < 2e7:
         return None
 
     # Collect all global buffer PARAM slots and dtypes
@@ -924,8 +923,7 @@ def _select_tile_configs(spec: ContractionSpec, hw: HWProfile) -> List[Tuple[str
         out.append((score, lbl, BM, BN, BK, sgy, sgz, tm, tn))
 
     out.sort(key=lambda x: x[0])
-    max_cfgs = int(os.environ.get("VIBEJIT_COOPMAT_CFGS", "3"))
-    return [x[1:] for x in out[:max_cfgs]]
+    return [x[1:] for x in out[:3]]
 
 
 def _emit_hoisted_tile_loader(
@@ -1264,8 +1262,6 @@ def generate_coopmat_candidates(
     compile 2-3 candidate `VK_KHR_cooperative_matrix` Implicit-GEMM SPIR-V kernels.
     Returns list of `(label, spv_bytes, glsl_src, gws, lws, subgroup_size, compile_ms)`.
     """
-    if os.environ.get("VIBEJIT_COOPMAT", "1") == "0":
-        return []
     hw = hw or get_hardware_profile()
     if not (hw.has_coop_matrix and hw.has_fp16 and hw.coop_m > 0 and hw.coop_n > 0 and hw.coop_k > 0):
         return []

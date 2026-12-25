@@ -50,14 +50,38 @@ def kernel_fingerprint(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+def megakernel_fingerprint(
+    hw_name: str,
+    sg: int,
+    kind: str,
+    wg_x: int,
+    subkernel_sigs: Any,
+) -> str:
+    """Stable content-addressed fingerprint for a megakernel region."""
+    payload = json.dumps(
+        {
+            "v": 1,
+            "hw": hw_name,
+            "sg": int(sg),
+            "kind": kind,
+            "wg_x": int(wg_x),
+            "subs": list(subkernel_sigs),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
 class VibeJitCache:
-    """On-disk incremental cache for tuned kernels and graph fusion plans."""
+    """On-disk incremental cache for tuned kernels, megakernels, and graph fusion plans."""
 
     def __init__(self, cache_dir: Optional[Path] = None) -> None:
         self.cache_dir = Path(cache_dir or DEFAULT_CACHE_DIR)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.fusion_dir = self.cache_dir / "fusion_plans"
         self.fusion_dir.mkdir(parents=True, exist_ok=True)
+        self.mega_dir = self.cache_dir / "megakernels"
+        self.mega_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.cache_dir / "index.json"
         self._mem: Dict[str, Dict[str, Any]] = {}
         self._load_index()
@@ -152,7 +176,46 @@ class VibeJitCache:
         except OSError:
             pass
 
+    def get_megakernel(self, sig: str) -> Optional[Tuple[Dict[str, Any], Optional[bytes]]]:
+        p = self.mega_dir / f"{sig}.json"
+        if not p.exists():
+            return None
+        try:
+            meta = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        spv_p = self.mega_dir / f"{sig}.spv"
+        spv = None
+        if meta.get("active"):
+            if not spv_p.exists():
+                return None
+            try:
+                spv = spv_p.read_bytes()
+            except OSError:
+                return None
+        return meta, spv
+
+    def put_megakernel(self, sig: str, meta: Dict[str, Any], spv_bytes: Optional[bytes] = None) -> None:
+        meta = dict(meta)
+        meta["updated_at"] = time.time()
+        try:
+            if spv_bytes is not None and meta.get("active"):
+                tmp_spv = self.mega_dir / f".{sig}_{os.getpid()}.spv"
+                tmp_spv.write_bytes(spv_bytes)
+                tmp_spv.replace(self.mega_dir / f"{sig}.spv")
+            tmp_j = self.mega_dir / f".{sig}_{os.getpid()}.json"
+            tmp_j.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            tmp_j.replace(self.mega_dir / f"{sig}.json")
+        except OSError:
+            pass
+
     def stats(self) -> Dict[str, Any]:
         hits = len(self._mem)
         improved = sum(1 for v in self._mem.values() if v.get("speedup", 1.0) > 1.02)
-        return {"cached_kernels": hits, "improved_kernels": improved, "cache_dir": str(self.cache_dir)}
+        megas = len(list(self.mega_dir.glob("*.json"))) if self.mega_dir.exists() else 0
+        return {
+            "cached_kernels": hits,
+            "improved_kernels": improved,
+            "cached_megakernels": megas,
+            "cache_dir": str(self.cache_dir),
+        }

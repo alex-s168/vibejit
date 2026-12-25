@@ -273,7 +273,7 @@ def run_parametric_autotune(
     (median GPU us), verify outputs against golden, and return:
       `(ok, verified, time_us, max_abs_err, error_str)`
     """
-    budget_trials = max_trials if max_trials is not None else int(os.environ.get("VIBEJIT_AUTO_TRIALS", "12"))
+    budget_trials = max_trials if max_trials is not None else 10
     trials: List[ScheduleTrial] = []
 
     hw = get_hardware_profile()

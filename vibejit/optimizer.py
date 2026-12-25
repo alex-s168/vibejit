@@ -40,15 +40,21 @@ def print_config_banner() -> None:
     if _CFG_PRINTED or os.environ.get("VIBEJIT_TUI", "1") == "0":
         return
     _CFG_PRINTED = True
-    has_key = "yes" if os.environ.get("OPENROUTER_API_KEY") else "no"
     hw = get_hardware_profile()
+    cstats = VibeJitCache().stats()
+    cm_s = f"{hw.coop_m}x{hw.coop_n}x{hw.coop_k}" if hw.has_coop_matrix and hw.coop_m > 0 else "off"
+    agent_on = os.environ.get("VIBEJIT_AGENT", "0") == "1"
+    if agent_on:
+        spent = load_budget().get("spent_usd", 0.0)
+        key_s = "ok" if os.environ.get("OPENROUTER_API_KEY") else "NO-KEY"
+        agent_s = f"on ({ALLOWED_MODEL.split('/')[-1]}, key={key_s}, ${spent:.2f}/${BUDGET_USD:.2f})"
+    else:
+        agent_s = "off"
     sys.stderr.write(
-        f"[VIBEJIT] v2 | hw={hw.device_name} ({hw.template_name}) "
-        f"fuse={os.environ.get('VIBEJIT_FUSE','1')} splitk={os.environ.get('VIBEJIT_SPLITK','1')} "
-        f"auto={os.environ.get('VIBEJIT_AUTO','1')} trials={os.environ.get('VIBEJIT_AUTO_TRIALS','10')} "
-        f"topK={os.environ.get('VIBEJIT_TOP_K','28')} "
-        f"agent={os.environ.get('VIBEJIT_AGENT','0')} rounds={os.environ.get('VIBEJIT_AGENT_ROUNDS','2')} "
-        f"model={ALLOWED_MODEL.split('/')[-1]} key={has_key} budget=${BUDGET_USD:.2f}\n"
+        f"[VIBEJIT] {hw.device_name} ({hw.template_name}) | "
+        f"coopmat={cm_s} | megakernels=auto | "
+        f"cache={cstats['cached_kernels']}k+{cstats['cached_megakernels']}m | "
+        f"agent={agent_s}\n"
     )
     sys.stderr.flush()
 
@@ -218,24 +224,23 @@ def optimize_hot_kernel(
     print_config_banner()
     maybe_launch_viewer()
 
-    do_auto = os.environ.get("VIBEJIT_AUTO", "1") != "0"
     do_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
-    if not do_auto and not do_agent:
-        return base_spv, 32, gws, slang_src
-
-    auto_trials_cap = int(os.environ.get("VIBEJIT_AUTO_TRIALS", "10")) if do_auto else 1
-    agent_top_k = int(os.environ.get("VIBEJIT_AGENT_TOP_K", "6"))
-    agent_rounds = int(os.environ.get("VIBEJIT_AGENT_ROUNDS", "2")) if do_agent else 0
+    auto_trials_cap = 10
+    agent_top_k = 6
+    agent_rounds = 2 if do_agent else 0
     allow_agent_here = do_agent and (hot_rank == 0 or hot_rank <= agent_top_k) and bool(slang_src)
     planned_agent = agent_rounds if allow_agent_here else 0
     tui_on = os.environ.get("VIBEJIT_TUI", "1") != "0"
 
-    mode_sig = f"vk_v3|cm={int(os.environ.get('VIBEJIT_COOPMAT','1')!='0')}|auto={int(do_auto)}:{auto_trials_cap}|agent={int(allow_agent_here)}:{planned_agent}"
     cache = VibeJitCache()
-    fp_key = kernel_fingerprint(prog_key or slang_src, gws, lws, name=name, dtype_sig=mode_sig)
-    hit = cache.get(fp_key)
-    if hit and hit.get("ok") and hit.get("verified", True):
-        cached_spv = cache.load_spv(fp_key)
+    prev_best = cache.get_best_for_prog(prog_key, gws)
+    prev_rounds_done = int(prev_best[1].get("agent_rounds_done") or 0) if prev_best else 0
+    prev_feedback_hist: List[str] = list(prev_best[1].get("agent_feedback") or []) if prev_best else []
+
+    # When agent is OFF, ALWAYS reuse the fastest verified cached winner immediately!
+    if not allow_agent_here and prev_best is not None:
+        pk, hit = prev_best
+        cached_spv = cache.load_spv(pk)
         if cached_spv:
             best_gws_raw = hit.get("best_gws") or list(gws)
             best_gws = (int(best_gws_raw[0]), int(best_gws_raw[1]), int(best_gws_raw[2]))
@@ -246,6 +251,10 @@ def optimize_hot_kernel(
                 t.total_cost_usd = load_budget().get("spent_usd", 0.0)
                 t.finish(hit.get("winner", "cache"), hit.get("speedup", 1.0), cache_hit=True, max_abs_err=hit.get("max_abs_err", 0.0))
             return cached_spv, int(hit.get("subgroup_size", 32)), best_gws, hit.get("best_src", slang_src)
+
+    next_total_rounds = prev_rounds_done + planned_agent
+    mode_sig = f"vk_v3|cm=1|auto=1:{auto_trials_cap}|agent={int(allow_agent_here)}:{next_total_rounds}"
+    fp_key = kernel_fingerprint(prog_key or slang_src, gws, lws, name=name, dtype_sig=mode_sig)
 
     # Snapshot initial writable buffers + capture golden output from baseline
     if verifier is not None and verifier.active:
@@ -381,16 +390,17 @@ def optimize_hot_kernel(
         best_opts = list(best_auto.opts)
         winner = best_auto.stage
 
-        # Stage 2: Optional Verified GPU Micro-Kernel Agent (Slang OR GLSL + custom grid/wg + clean NOOPT math spec!)
+        # Stage 2: Incremental Verified Reasoning GPU Agent (continues from prior wins + feedback!)
         agent_records: List[Dict[str, Any]] = []
+        feedback_log: List[str] = list(prev_feedback_hist[-4:])
         has_glslc = bool(shutil.which("glslc"))
         hw = get_hardware_profile()
         clean_ref_src, clean_ref_grid = ("", None)
         if planned_agent > 0 and preopt_ast is not None and renderer is not None:
             clean_ref_src, clean_ref_grid = render_clean_reference(preopt_ast, renderer)
         if planned_agent > 0 and best_src:
-            feedback_log: List[str] = []
-            for r in range(1, planned_agent + 1):
+            for r_step in range(1, planned_agent + 1):
+                r = prev_rounds_done + r_step
                 t0 = time.time()
                 ir_now = extract_kernel_loopnest_from_uop(
                     name=name,
@@ -414,7 +424,7 @@ def optimize_hot_kernel(
                         best_us=best_us,
                         round_idx=r,
                         total_rounds=planned_agent,
-                        prev_feedback="\n".join(feedback_log[-3:]),
+                        prev_feedback="\n".join(feedback_log[-4:]),
                         has_glslc=has_glslc,
                         clean_ref_src=clean_ref_src,
                         clean_ref_grid=clean_ref_grid,
@@ -548,8 +558,17 @@ def optimize_hot_kernel(
         "calls": calls,
         "best_src": best_src,
         "run_cost_usd": round(tui.run_cost_usd, 8),
+        "agent_rounds_done": next_total_rounds if planned_agent > 0 else prev_rounds_done,
+        "agent_feedback": feedback_log[-6:],
     }
     cache.put(fp_key, entry, spv_bytes=best_spv)
+    # Also attach updated feedback history onto prev_best if it stayed the fastest so future runs remember!
+    if planned_agent > 0 and prev_best is not None and prev_best[0] != fp_key:
+        pk, pe = prev_best
+        pe = dict(pe)
+        pe["agent_rounds_done"] = next_total_rounds
+        pe["agent_feedback"] = feedback_log[-6:]
+        cache.put(pk, pe)
     _export_viewer_json(final_ir, entry, auto_trials, best_auto, agent_records)
     return best_spv, best_sg, best_gws, best_src
 

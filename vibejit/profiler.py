@@ -60,7 +60,7 @@ class SessionProfiler:
 
     @property
     def target_profile_steps(self) -> int:
-        return max(1, int(os.environ.get("VIBEJIT_PROFILE_STEPS", "2")))
+        return 2
 
     def is_profiling(self) -> bool:
         return self.phase == self.PHASE_PROFILING
@@ -108,9 +108,7 @@ class SessionProfiler:
         if self.phase != self.PHASE_PROFILING:
             return False
 
-        min_unique = int(os.environ.get("VIBEJIT_PROFILE_MIN_KERNELS", "12"))
-        min_gpu_us = float(os.environ.get("VIBEJIT_PROFILE_MIN_US", "5000.0"))
-        if not force and len(self._step_unique) < min_unique and self.total_gpu_us < min_gpu_us:
+        if not force and len(self._step_unique) < 12 and self.total_gpu_us < 5000.0:
             return False
 
         self._profile_steps_done += 1
@@ -131,10 +129,10 @@ class SessionProfiler:
         if not self.profiles:
             return False
 
-        top_k = int(os.environ.get("VIBEJIT_TOP_K", "28"))
-        cover_pct = float(os.environ.get("VIBEJIT_COVER_PCT", "96.0"))
-        min_share_pct = float(os.environ.get("VIBEJIT_MIN_SHARE_PCT", "0.25"))
-        min_us = float(os.environ.get("VIBEJIT_MIN_US", "40.0"))
+        top_k = 28
+        cover_pct = 96.0
+        min_share_pct = 0.25
+        min_us = 40.0
 
         ranked = sorted(self.profiles.values(), key=lambda p: p.total_us, reverse=True)
         tot = max(self.total_gpu_us, 1e-6)

@@ -24,7 +24,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .cache import VibeJitCache, kernel_fingerprint
+from .cache import VibeJitCache, kernel_fingerprint, megakernel_fingerprint
 from .compiler import ROOT, compile_slang_to_spv, lookup_slang_for_spv
 from .fusion import install_fusion_hook
 from .hw import get_hardware_profile, probe_hardware
@@ -331,10 +331,7 @@ if _HAS_TINYGRAD:
             """If this kernel already has a verified tuned winner on disk, load it immediately!"""
             if self.prg_uop is None:
                 return
-            do_auto = os.environ.get("VIBEJIT_AUTO", "1") != "0"
             do_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
-            if not do_auto and not do_agent:
-                return
             try:
                 gs_raw, ls_raw = self.prg_uop.arg.launch_dims({})
                 gws = (int(gs_raw[0]), int(gs_raw[1]) if len(gs_raw) > 1 else 1, int(gs_raw[2]) if len(gs_raw) > 2 else 1)
@@ -343,12 +340,24 @@ if _HAS_TINYGRAD:
                 return
 
             cache = VibeJitCache()
-            # When VIBEJIT_AGENT=1, only skip tuning if an agent-tuned entry for this exact rounds count exists;
-            # otherwise preload the fastest cached variant for Step 0/1 speed while keeping it eligible for agent tuning!
-            auto_trials = int(os.environ.get("VIBEJIT_AUTO_TRIALS", "10")) if do_auto else 1
-            agent_rounds = int(os.environ.get("VIBEJIT_AGENT_ROUNDS", "2")) if do_agent else 0
-            if do_agent:
-                mode_sig = f"vk_v2|auto={int(do_auto)}:{auto_trials}|agent=1:{agent_rounds}"
+            # ALWAYS preload the fastest verified cached winner so Step-1 profiling sees current timings!
+            # When VIBEJIT_AGENT=1, keep `_tuned=False` so top remaining bottlenecks get incremental agent rounds.
+            best_pair = cache.get_best_for_prog(self.prog_key, gws)
+            if best_pair is not None:
+                fk, hit = best_pair
+                spv = cache.load_spv(fk)
+                if spv:
+                    bg = hit.get("best_gws") or list(gws)
+                    self.apply_tuned(spv, int(hit.get("subgroup_size", 32)), gws, (int(bg[0]), int(bg[1]), int(bg[2])), hit.get("best_src", self.src))
+                    if do_agent:
+                        self._tuned = False
+                    else:
+                        GLOBAL_PROFILER.mark_tuned(self.prog_key)
+                    return
+
+            if not do_agent:
+                # Fallback exact fingerprint check for older cache entries without orig_gws
+                mode_sig = "vk_v2|auto=1:10|agent=0:0"
                 fp = kernel_fingerprint(self.prog_key or self.src, gws, lws, name=self.name, dtype_sig=mode_sig)
                 hit = cache.get(fp)
                 if hit and hit.get("ok") and hit.get("verified", True):
@@ -357,40 +366,6 @@ if _HAS_TINYGRAD:
                         bg = hit.get("best_gws") or list(gws)
                         self.apply_tuned(spv, int(hit.get("subgroup_size", 32)), gws, (int(bg[0]), int(bg[1]), int(bg[2])), hit.get("best_src", self.src))
                         GLOBAL_PROFILER.mark_tuned(self.prog_key)
-                        return
-                # Preload fastest cached auto/coopmat winner so Step-1 profiling ranks the TRUE
-                # post-compiler bottlenecks (without marking as agent-tuned yet!)
-                best_pair = cache.get_best_for_prog(self.prog_key, gws)
-                if best_pair is not None:
-                    fk, ahit = best_pair
-                    spv = cache.load_spv(fk)
-                    if spv:
-                        bg = ahit.get("best_gws") or list(gws)
-                        self.apply_tuned(spv, int(ahit.get("subgroup_size", 32)), gws, (int(bg[0]), int(bg[1]), int(bg[2])), ahit.get("best_src", self.src))
-                        self._tuned = False
-                return
-
-            # When VIBEJIT_AGENT=0, ALWAYS load the fastest verified cached winner (whether agent or auto!)
-            best_pair = cache.get_best_for_prog(self.prog_key, gws)
-            if best_pair is not None:
-                fk, hit = best_pair
-                spv = cache.load_spv(fk)
-                if spv:
-                    bg = hit.get("best_gws") or list(gws)
-                    self.apply_tuned(spv, int(hit.get("subgroup_size", 32)), gws, (int(bg[0]), int(bg[1]), int(bg[2])), hit.get("best_src", self.src))
-                    GLOBAL_PROFILER.mark_tuned(self.prog_key)
-                    return
-
-            # Fallback exact fingerprint check for older cache entries without orig_gws
-            mode_sig = f"vk_v2|auto={int(do_auto)}:{auto_trials}|agent=0:0"
-            fp = kernel_fingerprint(self.prog_key or self.src, gws, lws, name=self.name, dtype_sig=mode_sig)
-            hit = cache.get(fp)
-            if hit and hit.get("ok") and hit.get("verified", True):
-                spv = cache.load_spv(fp)
-                if spv:
-                    bg = hit.get("best_gws") or list(gws)
-                    self.apply_tuned(spv, int(hit.get("subgroup_size", 32)), gws, (int(bg[0]), int(bg[1]), int(bg[2])), hit.get("best_src", self.src))
-                    GLOBAL_PROFILER.mark_tuned(self.prog_key)
 
         def apply_tuned(
             self,
@@ -514,8 +489,7 @@ if _HAS_TINYGRAD:
 
             # Never interfere with tinygrad's BEAM or optimize_local_size timing calls!
             if not self.is_search_candidate:
-                do_opt = (os.environ.get("VIBEJIT_AUTO", "1") != "0") or (os.environ.get("VIBEJIT_AGENT", "0") == "1")
-                if do_opt and not self._tuned and GLOBAL_PROFILER.should_tune_now(self.prog_key):
+                if not self._tuned and GLOBAL_PROFILER.should_tune_now(self.prog_key):
                     self._run_hot_tuning(rawbufs, gws, lws)
                     # Note: _run_hot_tuning already left golden/verified outputs in `rawbufs`!
                     return 0.0 if wait else None
@@ -524,12 +498,8 @@ if _HAS_TINYGRAD:
             self._ensure_pipe(len(rawbufs))
             arr = (ctypes.c_void_p * max(1, len(rawbufs)))(*[ctypes.c_void_p(b) for b in rawbufs])
 
-            # Measure GPU timestamps ONLY when explicitly asked OR during fast Step-0 profiling pass
-            do_profile = (
-                not self.is_search_candidate
-                and GLOBAL_PROFILER.is_profiling()
-                and ((os.environ.get("VIBEJIT_AUTO", "1") != "0") or (os.environ.get("VIBEJIT_AGENT", "0") == "1"))
-            )
+            # Measure GPU timestamps ONLY when explicitly asked OR during fast Step-0/1 profiling pass
+            do_profile = not self.is_search_candidate and GLOBAL_PROFILER.is_profiling()
             measure = 1 if (wait or do_profile) else 0
             t_us = float(
                 self.lib.vj_dispatch(
@@ -722,20 +692,55 @@ def register_vibejit_device() -> bool:
                         est_us=est_us,
                     ))
 
-                allow_persist = os.environ.get("VIBEJIT_MEGA_PERSISTENT", "1") != "0"
-                max_stage_us = float(os.environ.get("VIBEJIT_MEGA_MAX_STAGE_US", "100.0"))
                 regions = partition_into_megakernels(
                     subkernels,
-                    allow_persistent=allow_persist,
-                    max_persistent_stage_us=max_stage_us,
+                    allow_persistent=True,
+                    max_persistent_stage_us=100.0,
                 )
+                cache = VibeJitCache()
                 plan: Dict[int, CompiledMegakernel] = {}
+                n_cached_active = 0
+                n_cached_skip = 0
+                n_new = 0
                 for reg in regions:
+                    sub_sigs = [
+                        (sk.prog_key, list(sk.gws), list(sk.lws), hashlib.sha256(sk.slang_src.encode("utf-8")).hexdigest()[:16])
+                        for w in reg.waves for sk in w
+                    ]
+                    msig = megakernel_fingerprint(hw.device_name, hw.default_subgroup_size, reg.kind, reg.wg_x, sub_sigs)
+                    cached_mk = cache.get_megakernel(msig)
+                    if cached_mk is not None:
+                        cmeta, cspv = cached_mk
+                        if not cmeta.get("active"):
+                            n_cached_skip += 1
+                            continue
+                        if cspv is not None:
+                            dg = cmeta.get("dispatch_gws") or [1, 1, 1]
+                            mk = CompiledMegakernel(
+                                region=reg,
+                                lib=lib,
+                                slang_src="",
+                                spv_bytes=cspv,
+                                dispatch_gws=(int(dg[0]), int(dg[1]), int(dg[2])),
+                                uses_sync_buf=bool(cmeta.get("uses_sync_buf", False)),
+                                subgroup_size=int(cmeta.get("subgroup_size", hw.default_subgroup_size)),
+                            )
+                            mk.verified = True
+                            mk.active = True
+                            mk.unfused_us = float(cmeta.get("unfused_us", 0.0))
+                            mk.mega_us = float(cmeta.get("mega_us", 0.0))
+                            mk.max_abs_err = float(cmeta.get("max_abs_err", 0.0))
+                            mk.cache_sig = msig
+                            plan[reg.start_idx] = mk
+                            n_cached_active += 1
+                            continue
+
                     msrc, mgws, uses_sync = emit_megakernel_slang(reg, persistent_wgs=hw.max_persistent_wgs)
                     ok, spv, _err, _cms = compile_slang_to_spv(msrc)
                     if not ok:
+                        cache.put_megakernel(msig, {"active": False, "verified": False, "error": "compile_fail"})
                         continue
-                    plan[reg.start_idx] = CompiledMegakernel(
+                    mk = CompiledMegakernel(
                         region=reg,
                         lib=lib,
                         slang_src=msrc,
@@ -744,15 +749,16 @@ def register_vibejit_device() -> bool:
                         uses_sync_buf=uses_sync,
                         subgroup_size=hw.default_subgroup_size,
                     )
-                if os.environ.get("VIBEJIT_TUI", "1") != "0" and plan:
+                    mk.cache_sig = msig
+                    plan[reg.start_idx] = mk
+                    n_new += 1
+                if os.environ.get("VIBEJIT_TUI", "1") != "0" and (plan or n_cached_skip):
                     n_orig = len(linear.src)
                     n_fused_calls = sum(mk.region.end_idx - mk.region.start_idx for mk in plan.values())
-                    n_h = sum(1 for mk in plan.values() if mk.region.kind == "horizontal")
-                    n_p = sum(1 for mk in plan.values() if mk.region.kind == "persistent")
                     import sys as _sys
                     _sys.stderr.write(
-                        f"[VIBEJIT] megakernel-plan | {n_orig} calls -> {len(plan)} megakernels "
-                        f"({n_h} horizontal, {n_p} persistent, covering {n_fused_calls}/{n_orig} calls)\n"
+                        f"[VIBEJIT] megakernels | {n_orig} calls -> {len(plan)} active/pending "
+                        f"(cached={n_cached_active} active + {n_cached_skip} skipped, new={n_new}, covering {n_fused_calls}/{n_orig} calls)\n"
                     )
                     _sys.stderr.flush()
                 return plan
@@ -765,9 +771,8 @@ def register_vibejit_device() -> bool:
                 jit: bool = False,
                 wait: bool = False,
             ):
-                mega_on = os.environ.get("VIBEJIT_MEGAKERNEL", "1") != "0"
-                # Activate megakernels cleanly once per-kernel profiling/tuning finishes (steady-state!)
-                if not mega_on or GLOBAL_PROFILER.phase != GLOBAL_PROFILER.PHASE_RUNNING or len(linear.src) < 4:
+                # Activate megakernels automatically once per-kernel profiling/tuning finishes (steady-state!)
+                if GLOBAL_PROFILER.phase != GLOBAL_PROFILER.PHASE_RUNNING or len(linear.src) < 4:
                     return orig_run_linear(linear, var_vals, input_uops, update_stats=update_stats, jit=jit, wait=wait)
 
                 inputs = list(input_uops)
@@ -816,6 +821,23 @@ def register_vibejit_device() -> bool:
                                 return tot_us
 
                             mk.verify_and_benchmark(resolved_ptrs, _run_unfused_slice, _BUF_SIZES)
+                            if mk.cache_sig:
+                                VibeJitCache().put_megakernel(
+                                    mk.cache_sig,
+                                    {
+                                        "name": mk.region.region_id,
+                                        "kind": mk.region.kind,
+                                        "active": bool(mk.active),
+                                        "verified": bool(mk.verified),
+                                        "unfused_us": round(mk.unfused_us, 3),
+                                        "mega_us": round(mk.mega_us, 3),
+                                        "max_abs_err": mk.max_abs_err,
+                                        "dispatch_gws": list(mk.dispatch_gws),
+                                        "uses_sync_buf": bool(mk.uses_sync_buf),
+                                        "subgroup_size": int(mk.subgroup_size),
+                                    },
+                                    spv_bytes=mk.spv if mk.active else None,
+                                )
                             # Golden outputs are already in buffers after verify_and_benchmark!
                             idx = mk.region.end_idx
                             continue

@@ -202,7 +202,7 @@ def call_agent(
         "messages": messages,
         "temperature": temperature,
         "max_tokens": eff_max_tokens,
-        "reasoning": {"enabled": True, "effort": os.environ.get("VIBEJIT_REASONING_EFFORT", "minimal")} if reasoning else {"enabled": False},
+        "reasoning": {"enabled": True, "effort": "minimal"} if reasoning else {"enabled": False},
     }
     req = urllib.request.Request(
         "https://openrouter.ai/api/v1/chat/completions",
@@ -381,12 +381,11 @@ def propose_kernel_rewrite(
         f"```{src_lang}\n{shown_curr}\n```\n"
         "Derive the exact index formula from the CLEAN MATHEMATICAL REFERENCE and emit ```json``` + a MUCH FASTER, compact, verified ```glsl``` or ```slang``` shader!"
     )
-    use_reasoning = os.environ.get("VIBEJIT_REASONING", "1") != "0"
     text, meta = call_agent(
         [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
         temperature=0.25,
-        max_tokens=32768 if use_reasoning else 8192,
-        reasoning=use_reasoning,
+        max_tokens=32768,
+        reasoning=True,
     )
     obj = extract_json(text) or {}
     hyp = str(obj.get("hypothesis", ""))[:220]
@@ -484,12 +483,11 @@ def propose_megakernel_fusion(
         f"Current megakernel Slang source:\n```slang\n{mega_src[:12000]}\n```\n"
         "Fuse stages across barriers into SLM/registers and emit ```json``` + ```slang``` or ```glsl```!"
     )
-    use_reasoning = os.environ.get("VIBEJIT_REASONING", "1") != "0"
     text, meta = call_agent(
         [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
         temperature=0.25,
-        max_tokens=32768 if use_reasoning else 8192,
-        reasoning=use_reasoning,
+        max_tokens=32768,
+        reasoning=True,
     )
     obj = extract_json(text) or {}
     hyp = str(obj.get("hypothesis", ""))[:220]

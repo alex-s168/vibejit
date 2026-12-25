@@ -263,8 +263,8 @@ def _vibejit_split_reduceop(reduce: Any, x: Any) -> Any:
     in_numel = int(prod(x.shape))
     ratio = in_numel // max(1, out_numel)
 
-    min_ratio = int(os.environ.get("VIBEJIT_SPLITK_RATIO", "4096"))
-    max_out = int(os.environ.get("VIBEJIT_SPLITK_MAX_OUT", "65536"))
+    min_ratio = 4096
+    max_out = 65536
     # Only split when output parallelism is low enough that GPU cores would starve,
     # and the reduction work is heavy enough to amortize the tiny second-stage reduce.
     if out_numel > max_out or ratio < min_ratio:
@@ -446,10 +446,7 @@ def _get_or_plan_agent_fusion(fg: FusionGraph) -> Dict[str, Any]:
     if cached is not None:
         return cached
 
-    want_agent = (
-        os.environ.get("VIBEJIT_AGENT_FUSION", "") == "1"
-        or (os.environ.get("VIBEJIT_AGENT", "0") == "1" and os.environ.get("VIBEJIT_AGENT_FUSION", "1") != "0")
-    )
+    want_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
     if not want_agent or fg.removable_stages < 8 or not os.environ.get("OPENROUTER_API_KEY"):
         return {}
 
@@ -486,22 +483,15 @@ def install_fusion_hook() -> bool:
     orig_get_kernel_graph = rg.get_kernel_graph
 
     def _vibejit_get_kernel_graph(sink: UOp) -> UOp:
-        if os.environ.get("VIBEJIT_FUSE", "1") == "0":
-            ret = orig_get_kernel_graph(sink)
-            _record_emitted_kernels(ret)
-            return ret
-
-        # 1. Pre-rangeify rewrites + occupancy-aware Split-K
+        # 1. Pre-rangeify rewrites + occupancy-aware Split-K (automatic)
         tsink = graph_rewrite(sink, rg.multi_pm, name="multi_pm")
         if OPENPILOT_HACKS:
             tsink = graph_rewrite(tsink, rg.pm_fold_moved_after, ctx={}, name="fold moved afters")
 
-        # Inject occupancy-aware Split-K BEFORE tinygrad's default earliest_rewrites
-        if os.environ.get("VIBEJIT_SPLITK", "1") != "0":
-            pm_splitk = PatternMatcher([
-                (UPat(Ops.REDUCE, name="reduce", src=(UPat.var("x"),)), _vibejit_split_reduceop),
-            ])
-            tsink = graph_rewrite(tsink, pm_splitk, bottom_up=True, name="vibejit split-k")
+        pm_splitk = PatternMatcher([
+            (UPat(Ops.REDUCE, name="reduce", src=(UPat.var("x"),)), _vibejit_split_reduceop),
+        ])
+        tsink = graph_rewrite(tsink, pm_splitk, bottom_up=True, name="vibejit split-k")
 
         tsink = graph_rewrite(tsink, rg.pm_mops + rg.earliest_rewrites, bottom_up=True, name="earliest rewrites")
         tsink = graph_rewrite(tsink, rg.pm_copy_to_store, ctx=itertools.count(0), bottom_up=True, name="convert copy to store")
@@ -526,8 +516,8 @@ def install_fusion_hook() -> bool:
         force_slm = set(plan.get("promote_slm", []))
         keep_global = set(plan.get("keep_global", []))
 
-        max_fuse_bufs = int(os.environ.get("VIBEJIT_MAX_FUSE_BUFS", "12"))
-        allow_slm = os.environ.get("VIBEJIT_SLM_FUSE", "0") == "1"
+        max_fuse_bufs = 12
+        allow_slm = False
         fuse_stats = {"inline_fused": 0, "slm_promoted": 0}
 
         fuse_ctx = _StageFusionCtx(

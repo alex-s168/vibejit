@@ -279,7 +279,7 @@ def partition_into_megakernels(
             chain: List[SubKernelInfo] = [sk0]
             waves: List[List[SubKernelInfo]] = [[sk0]]
             j = i + 1
-            max_chain = int(os.environ.get("VIBEJIT_MEGA_MAX_STAGES", "12"))
+            max_chain = 12
             while j < n and subkernels[j] is not None and len(chain) < max_chain:
                 cand = subkernels[j]
                 assert cand is not None
@@ -550,6 +550,7 @@ class CompiledMegakernel:
         self.mega_us = 0.0
         self.max_abs_err = 0.0
         self.winner_label = "deterministic"
+        self.cache_sig: str = ""
 
         if self.uses_sync_buf:
             self.sync_ptr = int(self.lib.vj_alloc(16))
@@ -674,11 +675,10 @@ class CompiledMegakernel:
             # 2. Optional LLM cross-stage fusion inside persistent megakernels (when VIBEJIT_AGENT=1!)
             if (
                 os.environ.get("VIBEJIT_AGENT", "0") == "1"
-                and os.environ.get("VIBEJIT_MEGA_AGENT", "1") != "0"
                 and self.region.kind == "persistent"
                 and self.region.internal_buf_indices
                 and best_us < float("inf")
-                and best_us >= float(os.environ.get("VIBEJIT_MEGA_AGENT_MIN_US", "500.0"))
+                and best_us >= 500.0
             ):
                 try:
                     from .agent import propose_megakernel_fusion
@@ -722,8 +722,7 @@ class CompiledMegakernel:
         self.verified = best_us < float("inf")
         self.mega_us = best_us if self.verified else unfused_us
         self.max_abs_err = best_err if self.verified else float("inf")
-        force = os.environ.get("VIBEJIT_MEGA_FORCE", "0") == "1"
-        self.active = self.verified and (force or self.mega_us <= unfused_us * 1.02)
+        self.active = self.verified and (self.mega_us <= unfused_us * 1.02)
         if self.verified:
             self.swap_spv(best_spv, best_src, best_sg, best_gws, self.winner_label)
 
