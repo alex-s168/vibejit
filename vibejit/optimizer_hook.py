@@ -364,8 +364,14 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
     except Exception:
         return k
 
-    # Fast cache check keyed by AST
-    key = kernel_fingerprint(ast_key, (amt,), None, name=name)
+    # Fast cache check keyed by AST + device + optimization mode (auto vs agent rounds)
+    dev_sig = ""
+    try:
+        dev_sig = str(k.ren.target.device)
+    except Exception:
+        dev_sig = os.environ.get("DEV", "")
+    mode_sig = f"dev={dev_sig}|auto={os.environ.get('VIBEJIT_AUTO','1')}|agent={os.environ.get('VIBEJIT_AGENT','0')}|rounds={os.environ.get('VIBEJIT_AGENT_ROUNDS','1')}"
+    key = kernel_fingerprint(ast_key, (amt,), None, name=name, dtype_sig=mode_sig)
     _print_config_banner()
     maybe_launch_viewer()
 
