@@ -323,7 +323,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
 
     try:
         rawbufs_alloc = tg_search._ensure_buffer_alloc(rawbufs)
-        base_comp = tg_search._try_compile(k)
+        _, base_comp = tg_search._try_compile((0, k))
     except Exception as e:
         if tui_enabled:
             t = VibeJitTUI(name, 1, HARD_BUDGET_USD, enabled=True)
@@ -366,7 +366,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
 
     for idx, (act_id, cand_sched) in enumerate(actions):
         try:
-            comp = tg_search._try_compile(cand_sched)
+            _, comp = tg_search._try_compile((idx + 1, cand_sched))
             if comp is None:
                 trials.append({"stage": f"opt{act_id}", "ok": False, "error": "compile failed"})
                 tui.update(f"opt{act_id}", False, None, note="compile fail")
