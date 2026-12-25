@@ -1,0 +1,175 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+
+layout(local_size_x = 16, local_size_y = 2, local_size_z = 4) in;
+
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+layout(std430, binding = 0) readonly buffer ABuf { float16_t A[]; };
+layout(std430, binding = 1) readonly buffer BBuf { float16_t B[]; };
+layout(std430, binding = 2) writeonly buffer CBuf { float C[]; };
+
+// Double-buffered SLM. Row-major, unpadded strides so coopMatLoad is exact.
+// A tile: 128 x 32 fp16 = 4096 halfs = 8192 bytes per buffer
+// B tile: 32 x 64 fp16  = 2048 halfs = 4096 bytes per buffer
+// Total: 2*(8192+4096) = 24576 bytes < 49152 SLM limit.
+shared float16_t sA[2][128 * 32];
+shared float16_t sB[2][32 * 64];
+
+// Helper: load 8 fp16 (16 bytes) from global into SLM at a 16B-aligned offset.
+// Uses uvec4 view over the fp16 buffer via bit-cast of the pointer index.
+// We read via A[] as float16_t but pack 8 at a time using a uvec4 alias.
+// GLSL 460: we can index the buffer as uvec4 by creating a second buffer view.
+layout(std430, binding = 0) readonly buffer ABufV { uvec4 Av[]; };
+layout(std430, binding = 1) readonly buffer BBufV { uvec4 Bv[]; };
+
+void main() {
+    const uint CM = 8u;
+    const uint CN = 16u;
+    const uint CK = 16u;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint sg_n_id = gl_LocalInvocationID.y;
+    uint sg_m_id = gl_LocalInvocationID.z;
+    uint tid = (sg_m_id * 2u + sg_n_id) * 16u + lane;
+
+    uint wg_row0 = gl_WorkGroupID.y * 128u;
+    uint wg_col0 = gl_WorkGroupID.x * 64u;
+    uint local_row0 = sg_m_id * (4u * CM);
+    uint local_col0 = sg_n_id * (2u * CN);
+
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[4][2];
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+
+    // Precompute global vector indices.
+    // A: each row has K fp16 = K/8 uvec4. We load 128 rows x 4 uvec4 (32 fp16) per k-tile.
+    // B: each row has N fp16 = N/8 uvec4. We load 32 rows x 8 uvec4 (64 fp16) per k-tile.
+    uint Kvec = pc.K >> 3;   // uvec4 per row of A
+    uint Nvec = pc.N >> 3;   // uvec4 per row of B
+
+    // Number of uvec4 loads per k-tile:
+    // A: 128 rows * 4 uvec4 = 512 uvec4, 128 threads -> 4 per thread
+    // B: 32 rows * 8 uvec4 = 256 uvec4, 128 threads -> 2 per thread
+
+    // Preload first k-tile into buffer 0.
+    {
+        uint k0 = 0u;
+        uint kvec0 = k0 >> 3;
+        // A load: 512 uvec4
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint r = idx >> 2;          // row 0..127
+            uint c = idx & 3u;          // uvec4 col 0..3
+            uvec4 v = Av[(wg_row0 + r) * Kvec + kvec0 + c];
+            uint base = r * 32u + c * 8u;
+            // store 8 fp16 into sA[0]
+            sA[0][base + 0u] = unpackFloat2x16(v.x).x;
+            sA[0][base + 1u] = unpackFloat2x16(v.x).y;
+            sA[0][base + 2u] = unpackFloat2x16(v.y).x;
+            sA[0][base + 3u] = unpackFloat2x16(v.y).y;
+            sA[0][base + 4u] = unpackFloat2x16(v.z).x;
+            sA[0][base + 5u] = unpackFloat2x16(v.z).y;
+            sA[0][base + 6u] = unpackFloat2x16(v.w).x;
+            sA[0][base + 7u] = unpackFloat2x16(v.w).y;
+        }
+        // B load: 256 uvec4
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            uint r = idx >> 3;          // row 0..31
+            uint c = idx & 7u;          // uvec4 col 0..7
+            uvec4 v = Bv[(k0 + r) * Nvec + (wg_col0 >> 3) + c];
+            uint base = r * 64u + c * 8u;
+            sB[0][base + 0u] = unpackFloat2x16(v.x).x;
+            sB[0][base + 1u] = unpackFloat2x16(v.x).y;
+            sB[0][base + 2u] = unpackFloat2x16(v.y).x;
+            sB[0][base + 3u] = unpackFloat2x16(v.y).y;
+            sB[0][base + 4u] = unpackFloat2x16(v.z).x;
+            sB[0][base + 5u] = unpackFloat2x16(v.z).y;
+            sB[0][base + 6u] = unpackFloat2x16(v.w).x;
+            sB[0][base + 7u] = unpackFloat2x16(v.w).y;
+        }
+    }
+    barrier();
+
+    uint cur = 0u;
+    uint num_k_tiles = pc.K >> 5; // K / 32
+
+    for (uint kt = 0; kt < num_k_tiles; ++kt) {
+        uint nxt = cur ^ 1u;
+        uint k0_next = (kt + 1u) << 5;
+
+        // Issue global loads for next tile into nxt buffer BEFORE compute
+        // (overlaps memory latency with DPAS).
+        if (kt + 1u < num_k_tiles) {
+            uint kvec0 = k0_next >> 3;
+            for (uint idx = tid; idx < 512u; idx += 128u) {
+                uint r = idx >> 2;
+                uint c = idx & 3u;
+                uvec4 v = Av[(wg_row0 + r) * Kvec + kvec0 + c];
+                uint base = r * 32u + c * 8u;
+                sA[nxt][base + 0u] = unpackFloat2x16(v.x).x;
+                sA[nxt][base + 1u] = unpackFloat2x16(v.x).y;
+                sA[nxt][base + 2u] = unpackFloat2x16(v.y).x;
+                sA[nxt][base + 3u] = unpackFloat2x16(v.y).y;
+                sA[nxt][base + 4u] = unpackFloat2x16(v.z).x;
+                sA[nxt][base + 5u] = unpackFloat2x16(v.z).y;
+                sA[nxt][base + 6u] = unpackFloat2x16(v.w).x;
+                sA[nxt][base + 7u] = unpackFloat2x16(v.w).y;
+            }
+            for (uint idx = tid; idx < 256u; idx += 128u) {
+                uint r = idx >> 3;
+                uint c = idx & 7u;
+                uvec4 v = Bv[(k0_next + r) * Nvec + (wg_col0 >> 3) + c];
+                uint base = r * 64u + c * 8u;
+                sB[nxt][base + 0u] = unpackFloat2x16(v.x).x;
+                sB[nxt][base + 1u] = unpackFloat2x16(v.x).y;
+                sB[nxt][base + 2u] = unpackFloat2x16(v.y).x;
+                sB[nxt][base + 3u] = unpackFloat2x16(v.y).y;
+                sB[nxt][base + 4u] = unpackFloat2x16(v.z).x;
+                sB[nxt][base + 5u] = unpackFloat2x16(v.z).y;
+                sB[nxt][base + 6u] = unpackFloat2x16(v.w).x;
+                sB[nxt][base + 7u] = unpackFloat2x16(v.w).y;
+            }
+        }
+
+        // Compute on cur buffer: 2 kk steps (kk=0, kk=16)
+        // Software pipeline: preload frags for kk=0, then loop.
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a_frag[4];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b_frag[2];
+
+        // kk = 0
+        for (uint i = 0; i < 4; ++i)
+            coopMatLoad(a_frag[i], sA[cur], (local_row0 + i * CM) * 32u + 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint j = 0; j < 2; ++j)
+            coopMatLoad(b_frag[j], sB[cur], 0u * 64u + (local_col0 + j * CN), 64u, gl_CooperativeMatrixLayoutRowMajor);
+
+        // Preload kk=16 frags into second set while issuing DPAS for kk=0
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a_frag2[4];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b_frag2[2];
+        for (uint i = 0; i < 4; ++i)
+            coopMatLoad(a_frag2[i], sA[cur], (local_row0 + i * CM) * 32u + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint j = 0; j < 2; ++j)
+            coopMatLoad(b_frag2[j], sB[cur], 16u * 64u + (local_col0 + j * CN), 64u, gl_CooperativeMatrixLayoutRowMajor);
+
+        for (uint i = 0; i < 4; ++i)
+            for (uint j = 0; j < 2; ++j)
+                acc[i][j] = coopMatMulAdd(a_frag[i], b_frag[j], acc[i][j]);
+
+        for (uint i = 0; i < 4; ++i)
+            for (uint j = 0; j < 2; ++j)
+                acc[i][j] = coopMatMulAdd(a_frag2[i], b_frag2[j], acc[i][j]);
+
+        barrier();
+        cur = nxt;
+    }
+
+    for (uint i = 0; i < 4; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            uint c_idx = (wg_row0 + local_row0 + i * CM) * pc.N + (wg_col0 + local_col0 + j * CN);
+            coopMatStore(acc[i][j], C, c_idx, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

@@ -1,0 +1,28 @@
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint S; uint H; uint D; } pc;
+layout(std430, binding = 0) readonly buffer XBuf { float X[]; };
+layout(std430, binding = 1) readonly buffer CosBuf { float C[]; };
+layout(std430, binding = 2) readonly buffer SinBuf { float Si[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { float Y[]; };
+void main() {
+    uint half_d = pc.D >> 1;
+    uint total = pc.S * pc.H * half_d;
+    uint base_idx = gl_GlobalInvocationID.x * 4;
+    for (uint k = 0; k < 4; ++k) {
+        uint idx = base_idx + k;
+        if (idx >= total) return;
+        uint i = idx % half_d;
+        uint tmp = idx / half_d;
+        uint h = tmp % pc.H;
+        uint s = tmp / pc.H;
+        uint freq_idx = s * half_d + i;
+        float c = C[freq_idx];
+        float sn = Si[freq_idx];
+        uint x_base = (s * pc.H + h) * pc.D;
+        float x0 = X[x_base + i];
+        float x1 = X[x_base + i + half_d];
+        Y[x_base + i] = x0 * c - x1 * sn;
+        Y[x_base + i + half_d] = x0 * sn + x1 * c;
+    }
+}

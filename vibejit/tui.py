@@ -1,0 +1,123 @@
+"""
+Live stderr TUI for VIBEJIT-CL kernel optimization:
+  - Progress estimate bar with live ETA
+  - Unicode kernel speed graph (latency us, lower = faster)
+  - Cost-used this run & cumulative budget counter ($ / $3.00)
+"""
+from __future__ import annotations
+
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+_BLOCKS = "▁▂▃▄▅▆▇█"
+_BAR_FILL = "█"
+_BAR_EMPTY = "░"
+
+
+def _fmt_bar(done: int, total: int, width: int = 18) -> str:
+    frac = max(0.0, min(1.0, done / max(total, 1)))
+    filled = int(round(frac * width))
+    return _BAR_FILL * filled + _BAR_EMPTY * (width - filled)
+
+
+def _sparkline(times_us: List[float]) -> str:
+    """Render latency sparkline (inverted: taller bar = FASTER throughput!)."""
+    if not times_us:
+        return ""
+    speeds = [1.0 / max(t, 1e-9) for t in times_us]
+    lo, hi = min(speeds), max(speeds)
+    span = hi - lo
+    if span < 1e-12:
+        return _BLOCKS[4] * len(speeds)
+    out = []
+    for s in speeds:
+        idx = int(round(((s - lo) / span) * (len(_BLOCKS) - 1)))
+        out.append(_BLOCKS[max(0, min(len(_BLOCKS) - 1, idx))])
+    return "".join(out)
+
+
+class VibeJitTUI:
+    """Prints a compact live optimization dashboard to stderr (never pollutes stdout)."""
+
+    def __init__(self, kernel_name: str, total_steps: int, budget_limit_usd: float = 3.00, enabled: bool = True) -> None:
+        self.kernel_name = kernel_name
+        self.total_steps = max(1, total_steps)
+        self.budget_limit_usd = budget_limit_usd
+        self.enabled = enabled
+        self.t_start = time.perf_counter()
+        self.is_tty = bool(sys.stderr.isatty())
+        self.times_us: List[float] = []
+        self.labels: List[str] = []
+        self.base_us: Optional[float] = None
+        self.best_us: Optional[float] = None
+        self.best_stage: str = "base"
+        self.run_cost_usd: float = 0.0
+        self.total_cost_usd: float = 0.0
+        self.step = 0
+
+    def update(
+        self,
+        stage: str,
+        ok: bool,
+        time_us: Optional[float] = None,
+        run_cost_usd: Optional[float] = None,
+        total_cost_usd: Optional[float] = None,
+        note: str = "",
+    ) -> None:
+        if not self.enabled:
+            return
+        self.step += 1
+        if run_cost_usd is not None:
+            self.run_cost_usd += run_cost_usd
+        if total_cost_usd is not None:
+            self.total_cost_usd = total_cost_usd
+
+        if ok and time_us is not None:
+            if self.base_us is None:
+                self.base_us = time_us
+            if self.best_us is None or time_us < self.best_us:
+                self.best_us = time_us
+                self.best_stage = stage
+            self.times_us.append(time_us)
+            self.labels.append(stage)
+
+        elapsed = time.perf_counter() - self.t_start
+        avg_per_step = elapsed / max(self.step, 1)
+        eta_s = max(0.0, (self.total_steps - self.step) * avg_per_step)
+        pct = min(100, int(round((self.step / self.total_steps) * 100)))
+        bar = _fmt_bar(self.step, self.total_steps, width=16)
+        spark = _sparkline(self.times_us)
+
+        sp = (self.base_us / self.best_us) if (self.base_us and self.best_us) else 1.0
+        t_str = f"{time_us:6.2f}us" if (ok and time_us is not None) else "  FAIL  "
+        best_str = f"{self.best_us:6.2f}us" if self.best_us is not None else "   -   "
+
+        line = (
+            f"[VIBEJIT] {self.kernel_name:14s} [{bar}] {self.step:2d}/{self.total_steps:<2d} {pct:3d}% "
+            f"ETA {eta_s:4.1f}s | {stage:10s} {t_str} | best {best_str} ({sp:4.2f}x) "
+            f"| spd {spark:<10s} | run ${self.run_cost_usd:.5f} (tot ${self.total_cost_usd:.4f}/${self.budget_limit_usd:.2f})"
+        )
+        if note:
+            line += f" | {note[:36]}"
+
+        if self.is_tty:
+            sys.stderr.write(f"\r\x1b[2K{line}")
+        else:
+            sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+    def finish(self, winner: str, speedup: float, cache_hit: bool = False) -> None:
+        if not self.enabled:
+            return
+        if self.is_tty:
+            sys.stderr.write("\n")
+        elapsed = time.perf_counter() - self.t_start
+        tag = "CACHE HIT" if cache_hit else f"DONE in {elapsed:.2f}s"
+        best_str = f"{self.best_us:.2f}us" if self.best_us is not None else "-"
+        spark = _sparkline(self.times_us)
+        sys.stderr.write(
+            f"[VIBEJIT] {self.kernel_name:14s} {tag} | winner={winner} ({best_str}, {speedup:.2f}x) "
+            f"| spd {spark} | run cost ${self.run_cost_usd:.5f} (tot ${self.total_cost_usd:.4f}/${self.budget_limit_usd:.2f})\n"
+        )
+        sys.stderr.flush()

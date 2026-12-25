@@ -1,0 +1,21 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+layout(std430, binding = 0) readonly buffer XBuf { float X[]; };
+layout(std430, binding = 1) readonly buffer WBuf { vec4 W[]; }; // [K, N/4] row-major
+layout(std430, binding = 2) writeonly buffer YBuf { vec4 Y[]; };
+void main() {
+    uint N4 = pc.N >> 2;
+    uint sg_id = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint col4 = gl_WorkGroupID.x * 4 + sg_id;
+    if (col4 >= N4) return;
+    vec4 acc = vec4(0.0);
+    for (uint k = lane; k < pc.K; k += 32) {
+        float xv = X[k];
+        acc = fma(vec4(xv), W[k * N4 + col4], acc);
+    }
+    vec4 res = subgroupAdd(acc);
+    if (lane == 0) Y[col4] = res;
+}

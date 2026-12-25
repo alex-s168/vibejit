@@ -1,0 +1,54 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint R; uint D; float eps; float pad; } pc;
+
+layout(std430, binding = 0) readonly buffer XBuf { vec4 X[]; };
+layout(std430, binding = 1) readonly buffer WBuf { vec4 W[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { vec4 Y[]; };
+
+shared float s_red[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.R) return;
+
+    uint D4 = pc.D >> 2;
+    uint base = row * D4;
+
+    // Each thread owns at most 2 vec4s (D4=1024, 512 threads).
+    // Cache them in registers to avoid the second global read of X.
+    vec4 x0 = vec4(0.0);
+    vec4 x1 = vec4(0.0);
+    float acc = 0.0;
+
+    uint j0 = tid;
+    if (j0 < D4) {
+        x0 = X[base + j0];
+        acc += dot(x0, x0);
+    }
+    uint j1 = tid + 512u;
+    if (j1 < D4) {
+        x1 = X[base + j1];
+        acc += dot(x1, x1);
+    }
+
+    float sg_sum = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0) {
+        s_red[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+
+    float total = 0.0;
+    uint n_sg = gl_NumSubgroups;
+    for (uint i = 0; i < n_sg; ++i) total += s_red[i];
+    float inv_rms = inversesqrt(total / float(pc.D) + pc.eps);
+
+    if (j0 < D4) {
+        Y[base + j0] = x0 * inv_rms * W[j0];
+    }
+    if (j1 < D4) {
+        Y[base + j1] = x1 * inv_rms * W[j1];
+    }
+}

@@ -1,0 +1,34 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint R; uint D; float eps; float pad; } pc;
+layout(std430, binding = 0) readonly buffer XBuf { float X[]; };
+layout(std430, binding = 1) readonly buffer ResBuf { float Res[]; };
+layout(std430, binding = 2) readonly buffer WBuf { float W[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { float Y[]; };
+layout(std430, binding = 4) writeonly buffer OutResBuf { float OutRes[]; };
+shared float s_red[8];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.R) return;
+    uint base = row * pc.D;
+    float acc = 0.0;
+    for (uint j = tid; j < pc.D; j += 128) {
+        float v = X[base + j] + Res[base + j];
+        OutRes[base + j] = v;
+        acc += v * v;
+    }
+    
+    float sg_sum = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0) s_red[gl_SubgroupID] = sg_sum;
+    barrier();
+    float total = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) total += s_red[i];
+    float inv_rms = inversesqrt(total / float(pc.D) + pc.eps);
+
+    for (uint j = tid; j < pc.D; j += 128) {
+        float v = X[base + j] + Res[base + j];
+        Y[base + j] = v * inv_rms * W[j];
+    }
+}

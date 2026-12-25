@@ -1,0 +1,150 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint H; uint S; uint D; float scale; } pc;
+layout(std430, binding = 0) readonly buffer QBuf { float Q[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float K[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float V[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { float O[]; };
+
+// 4 subgroups (32 lanes each) per workgroup -> 4 query rows per workgroup.
+// Each lane owns 4 dims (vec4) of D=128.
+// Key loop is tiled by 4 rows: K/V tile (4 x 128 floats each) is staged in SLM
+// and shared across all 4 query rows in the workgroup, cutting global K/V
+// traffic ~4x vs. the per-query-row streaming version.
+// Within a tile, 4 independent online-softmax accumulators are maintained to
+// expose ILP and hide exp()/subgroupAdd latency.
+
+shared vec4 sK[4 * 32];   // 4 key rows x 32 lanes of vec4 (128 dims)
+shared vec4 sV[4 * 32];   // 4 val rows x 32 lanes of vec4
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;   // 0..127
+    uint sg_id = gl_SubgroupID;           // 0..3
+    uint lane  = gl_SubgroupInvocationID; // 0..31
+
+    uint q_tile = gl_WorkGroupID.x;       // 0..31
+    uint h      = gl_WorkGroupID.y;
+    if (h >= pc.H) return;
+
+    uint q_row = q_tile * 4 + sg_id;
+    bool q_valid = (q_row < pc.S);
+
+    uint head_base = h * pc.S * pc.D;
+    uint d0 = lane * 4;
+
+    // Load Q row (vec4 coalesced across 32 lanes = 128 floats)
+    vec4 qv = vec4(0.0);
+    if (q_valid) {
+        uint base = head_base + q_row * pc.D + d0;
+        qv = vec4(Q[base], Q[base + 1], Q[base + 2], Q[base + 3]);
+    }
+
+    // Online softmax state per query row (uniform across subgroup)
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    vec4  o = vec4(0.0);
+
+    // Causal: only keys 0..q_row
+    uint max_k = q_valid ? q_row : 0u;
+    uint num_tiles = (max_k + 4u) >> 2; // ceil((max_k+1)/4)
+
+    // Each workgroup has 128 threads; a 4-row tile has 4*32 = 128 vec4 loads
+    // for K and 128 for V -> exactly one vec4 load per thread per tile.
+    // tid maps to (row_in_tile = tid >> 5, lane = tid & 31).
+    uint load_row  = tid >> 5;   // 0..3
+    uint load_lane = tid & 31;   // 0..31
+    uint load_d0   = load_lane * 4;
+
+    for (uint t = 0; t < num_tiles; ++t) {
+        uint k_base_row = t * 4u;
+
+        // Cooperative SLM load of 4 K rows and 4 V rows (one vec4 per thread each)
+        uint k_row_load = k_base_row + load_row;
+        vec4 kv_load = vec4(0.0);
+        vec4 vv_load = vec4(0.0);
+        if (k_row_load <= max_k) {
+            uint gbase = head_base + k_row_load * pc.D + load_d0;
+            kv_load = vec4(K[gbase], K[gbase + 1], K[gbase + 2], K[gbase + 3]);
+            vv_load = vec4(V[gbase], V[gbase + 1], V[gbase + 2], V[gbase + 3]);
+        }
+        sK[tid] = kv_load;
+        sV[tid] = vv_load;
+        barrier();
+
+        if (q_valid) {
+            // Process up to 4 key rows in this tile with independent accumulators
+            // to expose ILP across the 4 exp()/subgroupAdd chains.
+            float s0 = -3.402823466e+38;
+            float s1 = -3.402823466e+38;
+            float s2 = -3.402823466e+38;
+            float s3 = -3.402823466e+38;
+            vec4  v0 = vec4(0.0);
+            vec4  v1 = vec4(0.0);
+            vec4  v2 = vec4(0.0);
+            vec4  v3 = vec4(0.0);
+            bool  a0 = (k_base_row + 0u) <= max_k;
+            bool  a1 = (k_base_row + 1u) <= max_k;
+            bool  a2 = (k_base_row + 2u) <= max_k;
+            bool  a3 = (k_base_row + 3u) <= max_k;
+
+            if (a0) {
+                vec4 kv = sK[0 * 32 + lane];
+                vec4 vv = sV[0 * 32 + lane];
+                float p = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                s0 = subgroupAdd(p) * pc.scale;
+                v0 = vv;
+            }
+            if (a1) {
+                vec4 kv = sK[1 * 32 + lane];
+                vec4 vv = sV[1 * 32 + lane];
+                float p = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                s1 = subgroupAdd(p) * pc.scale;
+                v1 = vv;
+            }
+            if (a2) {
+                vec4 kv = sK[2 * 32 + lane];
+                vec4 vv = sV[2 * 32 + lane];
+                float p = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                s2 = subgroupAdd(p) * pc.scale;
+                v2 = vv;
+            }
+            if (a3) {
+                vec4 kv = sK[3 * 32 + lane];
+                vec4 vv = sV[3 * 32 + lane];
+                float p = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                s3 = subgroupAdd(p) * pc.scale;
+                v3 = vv;
+            }
+
+            // Merge the 4 scores into the running online-softmax state.
+            // Compute tile-local max first, then rescale once.
+            float tile_m = m;
+            if (a0) tile_m = max(tile_m, s0);
+            if (a1) tile_m = max(tile_m, s1);
+            if (a2) tile_m = max(tile_m, s2);
+            if (a3) tile_m = max(tile_m, s3);
+
+            float rescale = exp(m - tile_m);
+            l *= rescale;
+            o *= rescale;
+
+            if (a0) { float p = exp(s0 - tile_m); l += p; o += p * v0; }
+            if (a1) { float p = exp(s1 - tile_m); l += p; o += p * v1; }
+            if (a2) { float p = exp(s2 - tile_m); l += p; o += p * v2; }
+            if (a3) { float p = exp(s3 - tile_m); l += p; o += p * v3; }
+
+            m = tile_m;
+        }
+        barrier();
+    }
+
+    if (q_valid) {
+        vec4 outv = o / l;
+        uint obase = head_base + q_row * pc.D + d0;
+        O[obase]     = outv.x;
+        O[obase + 1] = outv.y;
+        O[obase + 2] = outv.z;
+        O[obase + 3] = outv.w;
+    }
+}

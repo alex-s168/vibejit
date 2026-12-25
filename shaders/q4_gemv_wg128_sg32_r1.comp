@@ -1,0 +1,61 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC { uint N; uint K; } pc;
+layout(std430, binding = 0) readonly buffer XBuf { vec4 X[]; };      // [K/4]
+layout(std430, binding = 1) readonly buffer QSBuf { uvec4 QS[]; };  // [N, K/32] (1 uvec4 = 32 x int4)
+layout(std430, binding = 2) readonly buffer ScBuf { float SC[]; };  // [N, K/32]
+layout(std430, binding = 3) writeonly buffer YBuf { float Y[]; };   // [N]
+
+float dot_q4_block(uvec4 qv, uint x_vec4_base) {
+    float s = 0.0;
+    // 4 uint32s -> 32 nibbles -> 8 vec4 activations
+    uint words[4] = uint[4](qv.x, qv.y, qv.z, qv.w);
+    [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+        uint word = words[w];
+        vec4 x0 = X[x_vec4_base + w * 2u];
+        vec4 x1 = X[x_vec4_base + w * 2u + 1u];
+        vec4 w0 = vec4(
+            float((word >>  0u) & 0xFu) - 8.0,
+            float((word >>  4u) & 0xFu) - 8.0,
+            float((word >>  8u) & 0xFu) - 8.0,
+            float((word >> 12u) & 0xFu) - 8.0
+        );
+        vec4 w1 = vec4(
+            float((word >> 16u) & 0xFu) - 8.0,
+            float((word >> 20u) & 0xFu) - 8.0,
+            float((word >> 24u) & 0xFu) - 8.0,
+            float((word >> 28u) & 0xFu) - 8.0
+        );
+        s += dot(w0, x0) + dot(w1, x1);
+    }
+    return s;
+}
+
+void main() {
+    uint nb = pc.K >> 5; // K / 32 blocks per row
+    uint lane = gl_SubgroupInvocationID;
+    uint row0 = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 1u;
+
+    float acc[1];
+    for (uint r = 0u; r < 1u; ++r) acc[r] = 0.0;
+
+    for (uint b = lane; b < nb; b += 32u) {
+        uint xb = b * 8u;
+        for (uint r = 0u; r < 1u; ++r) {
+            uint row = row0 + r;
+            if (row < pc.N) {
+                uint idx = row * nb + b;
+                acc[r] = fma(SC[idx], dot_q4_block(QS[idx], xb), acc[r]);
+            }
+        }
+    }
+
+    for (uint r = 0u; r < 1u; ++r) {
+        float res = subgroupAdd(acc[r]);
+        uint row = row0 + r;
+        if (lane == 0u && row < pc.N) Y[row] = res;
+    }
+}

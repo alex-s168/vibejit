@@ -1,0 +1,55 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+
+layout(local_size_x = 16, local_size_y = 2, local_size_z = 4) in;
+
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+layout(std430, binding = 0) readonly buffer ABuf { float16_t A[]; };
+layout(std430, binding = 1) readonly buffer BBuf { float16_t B[]; };
+layout(std430, binding = 2) writeonly buffer CBuf { float C[]; };
+
+void main() {
+    const uint CM = 8u;
+    const uint CN = 16u;
+    const uint CK = 16u;
+
+    uint sg_n_id = gl_LocalInvocationID.y;
+    uint sg_m_id = gl_LocalInvocationID.z;
+    uint row0 = (gl_WorkGroupID.y * 4u + sg_m_id) * (2u * CM);
+    uint col0 = (gl_WorkGroupID.x * 2u + sg_n_id) * (2u * CN);
+
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0; k0 < pc.K; k0 += CK) {
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a_frag[2];
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b_frag[2];
+
+        for (uint i = 0; i < 2; ++i) {
+            uint a_idx = (row0 + i * CM) * pc.K + k0;
+            coopMatLoad(a_frag[i], A, a_idx, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint j = 0; j < 2; ++j) {
+            uint b_idx = k0 * pc.N + (col0 + j * CN);
+            coopMatLoad(b_frag[j], B, b_idx, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 2; ++j) {
+                acc[i][j] = coopMatMulAdd(a_frag[i], b_frag[j], acc[i][j]);
+            }
+        }
+    }
+
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            uint c_idx = (row0 + i * CM) * pc.N + (col0 + j * CN);
+            coopMatStore(acc[i][j], C, c_idx, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

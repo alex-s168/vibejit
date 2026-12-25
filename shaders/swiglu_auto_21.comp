@@ -1,0 +1,17 @@
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint N; } pc;
+layout(std430, binding = 0) readonly buffer GateBuf { vec4 G[]; };
+layout(std430, binding = 1) readonly buffer UpBuf { vec4 U[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { vec4 Y[]; };
+void main() {
+    uint N4 = pc.N >> 2;
+    uint base = gl_GlobalInvocationID.x * 1;
+    for (uint k = 0; k < 1; ++k) {
+        uint i = base + k;
+        if (i >= N4) return;
+        vec4 g = G[i];
+        vec4 silu_g = g / (vec4(1.0) + exp(-g));
+        Y[i] = silu_g * U[i];
+    }
+}

@@ -1,0 +1,18 @@
+#version 460
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint V; uint S; uint D; } pc;
+layout(std430, binding = 0) readonly buffer IdxBuf { uint Ids[]; };
+layout(std430, binding = 1) readonly buffer EmbBuf { vec4 E[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { vec4 Y[]; };
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (s >= pc.S) return;
+    uint D4 = pc.D >> 2;
+    uint tok = Ids[s] % pc.V;
+    uint src = tok * D4;
+    uint dst = s * D4;
+    for (uint j = tid; j < D4; j += 128) {
+        Y[dst + j] = E[src + j];
+    }
+}

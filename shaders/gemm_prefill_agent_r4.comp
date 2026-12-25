@@ -1,0 +1,120 @@
+#version 460
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant) uniform PC { uint M; uint N; uint K; } pc;
+layout(std430, binding = 0) readonly buffer ABuf { float A[]; };
+layout(std430, binding = 1) readonly buffer BBuf { float B[]; };
+layout(std430, binding = 2) writeonly buffer CBuf { float C[]; };
+
+// Tile: 128 rows of A x 64 cols of B, k-tile = 16
+// sA: 16 (k) x 128 (m) padded to 132 for bank-conflict avoidance
+// sB: 16 (k) x 64 (n) padded to 68
+shared float sA[16][132];
+shared float sB[16][68];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x; // 0..15 -> n dimension (4 cols each)
+    uint ty = gl_LocalInvocationID.y; // 0..15 -> m dimension (8 rows each)
+    uint tid = ty * 16 + tx;
+    uint row0 = gl_WorkGroupID.y * 128;
+    uint col0 = gl_WorkGroupID.x * 64;
+
+    float acc[8][8];
+    for (uint i = 0; i < 8; ++i)
+        for (uint j = 0; j < 8; ++j)
+            acc[i][j] = 0.0;
+
+    for (uint k0 = 0; k0 < pc.K; k0 += 16) {
+        // Load A tile: 16 x 128 = 2048 floats, 256 threads -> 8 floats each
+        // Coalesced: each thread loads 2 vec4s along m (contiguous in A row-major? A is [m,k])
+        // A is row-major [M,K]: A[m*K + k]. For coalescing along k, load per-row.
+        // 16 rows of A (k), each 128 m-values. Use vec4 along k? No, k is inner.
+        // Better: load A[m, k0..k0+15] as 4 vec4s per m-row.
+        // 128 m-rows * 4 vec4 = 512 vec4 loads, 256 threads -> 2 vec4 each.
+        for (uint idx = tid; idx < 512; idx += 256) {
+            uint m_local = idx >> 2;          // 0..127
+            uint k_vec   = idx & 3;           // 0..3 -> k offset 0,4,8,12
+            uint gm = row0 + m_local;
+            uint gk = k0 + k_vec * 4;
+            vec4 v = vec4(0.0);
+            if (gm < pc.M && gk + 3 < pc.K) {
+                v = vec4(A[gm * pc.K + gk + 0],
+                         A[gm * pc.K + gk + 1],
+                         A[gm * pc.K + gk + 2],
+                         A[gm * pc.K + gk + 3]);
+            } else if (gm < pc.M) {
+                if (gk + 0 < pc.K) v.x = A[gm * pc.K + gk + 0];
+                if (gk + 1 < pc.K) v.y = A[gm * pc.K + gk + 1];
+                if (gk + 2 < pc.K) v.z = A[gm * pc.K + gk + 2];
+                if (gk + 3 < pc.K) v.w = A[gm * pc.K + gk + 3];
+            }
+            sA[k_vec * 4 + 0][m_local] = v.x;
+            sA[k_vec * 4 + 1][m_local] = v.y;
+            sA[k_vec * 4 + 2][m_local] = v.z;
+            sA[k_vec * 4 + 3][m_local] = v.w;
+        }
+
+        // Load B tile: 16 (k) x 64 (n) = 1024 floats, 256 threads -> 4 floats each
+        // B is row-major [K,N]: B[k*N + n]. Coalesce along n with vec4.
+        // 16 k-rows * 16 vec4 = 256 vec4 loads, 1 per thread.
+        {
+            uint k_local = tid >> 4;          // 0..15
+            uint n_vec   = tid & 15;          // 0..15 -> n offset 0,4,...,60
+            uint gk = k0 + k_local;
+            uint gn = col0 + n_vec * 4;
+            vec4 v = vec4(0.0);
+            if (gk < pc.K && gn + 3 < pc.N) {
+                v = vec4(B[gk * pc.N + gn + 0],
+                         B[gk * pc.N + gn + 1],
+                         B[gk * pc.N + gn + 2],
+                         B[gk * pc.N + gn + 3]);
+            } else if (gk < pc.K) {
+                if (gn + 0 < pc.N) v.x = B[gk * pc.N + gn + 0];
+                if (gn + 1 < pc.N) v.y = B[gk * pc.N + gn + 1];
+                if (gn + 2 < pc.N) v.z = B[gk * pc.N + gn + 2];
+                if (gn + 3 < pc.N) v.w = B[gk * pc.N + gn + 3];
+            }
+            sB[k_local][n_vec * 4 + 0] = v.x;
+            sB[k_local][n_vec * 4 + 1] = v.y;
+            sB[k_local][n_vec * 4 + 2] = v.z;
+            sB[k_local][n_vec * 4 + 3] = v.w;
+        }
+        barrier();
+
+        // Compute: each thread owns 8 m-rows (ty*8..ty*8+7) x 8 n-cols (tx*4..tx*4+3? no, need 8)
+        // 16 threads in x, 64 cols -> 4 cols per thread. But we want 8x8 reg tile.
+        // 16 ty * 8 = 128 m-rows OK. 16 tx * 4 = 64 n-cols. So reg tile is 8x4, not 8x8.
+        // Adjust: use 8x4 reg tile (matches 128x64 tile with 16x16 wg).
+        // Actually 16*8=128 (m), 16*4=64 (n) -> reg tile 8x4. Keep acc as 8x4.
+        // (acc declared 8x8 above; we only use [i][0..3].)
+        for (uint k = 0; k < 16; ++k) {
+            float a_reg[8];
+            float b_reg[4];
+            for (uint i = 0; i < 8; ++i) a_reg[i] = sA[k][ty * 8 + i];
+            for (uint j = 0; j < 4; ++j) b_reg[j] = sB[k][tx * 4 + j];
+            for (uint i = 0; i < 8; ++i) {
+                for (uint j = 0; j < 4; ++j) {
+                    acc[i][j] = fma(a_reg[i], b_reg[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Store: 8 m-rows x 4 n-cols per thread, coalesced along n with vec4
+    for (uint i = 0; i < 8; ++i) {
+        uint gr = row0 + ty * 8 + i;
+        if (gr >= pc.M) continue;
+        uint gc = col0 + tx * 4;
+        if (gc + 3 < pc.N) {
+            C[gr * pc.N + gc + 0] = acc[i][0];
+            C[gr * pc.N + gc + 1] = acc[i][1];
+            C[gr * pc.N + gc + 2] = acc[i][2];
+            C[gr * pc.N + gc + 3] = acc[i][3];
+        } else {
+            if (gc + 0 < pc.N) C[gr * pc.N + gc + 0] = acc[i][0];
+            if (gc + 1 < pc.N) C[gr * pc.N + gc + 1] = acc[i][1];
+            if (gc + 2 < pc.N) C[gr * pc.N + gc + 2] = acc[i][2];
+            if (gc + 3 < pc.N) C[gr * pc.N + gc + 3] = acc[i][3];
+        }
+    }
+}

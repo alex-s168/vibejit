@@ -1,0 +1,9 @@
+.env
+build/
+__pycache__/
+*.pyc
+*.spv
+viewer/target/
+results/*.json
+state/budget.json
+state/vibejit_cache/
