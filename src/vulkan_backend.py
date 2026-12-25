@@ -18,7 +18,18 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 VK_RUNNER = ROOT / "build" / "vk_runner"
-SPV_CACHE = ROOT / "build" / "spv_cache"
+def _writable_spv_cache() -> Path:
+    if os.environ.get("VIBEJIT_SPV_CACHE"):
+        return Path(os.environ["VIBEJIT_SPV_CACHE"])
+    candidate = ROOT / "build" / "spv_cache"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        return candidate
+    except OSError:
+        return Path.cwd() / ".vibejit" / "spv_cache"
+
+
+SPV_CACHE = _writable_spv_cache()
 GLSLC = Path("/nix/store/19rwnhag3gk7v23m3fmr16ghsixh12yv-shaderc-2026.1-bin/bin/glslc")
 GLSLANG = Path("/nix/store/apvdjc9ircr0h7rghcghamj88wjpw2zl-glslang-16.6.0-bin/bin/glslangValidator")
 

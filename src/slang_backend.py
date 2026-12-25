@@ -8,6 +8,7 @@ straight into our existing Vulkan 1.3 `build/vk_runner`!
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import time
@@ -15,7 +16,20 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
-SPV_CACHE = ROOT / "build" / "spv_cache"
+
+
+def _writable_spv_cache() -> Path:
+    if os.environ.get("VIBEJIT_SPV_CACHE"):
+        return Path(os.environ["VIBEJIT_SPV_CACHE"])
+    candidate = ROOT / "build" / "spv_cache"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        return candidate
+    except OSError:
+        return Path.cwd() / ".vibejit" / "spv_cache"
+
+
+SPV_CACHE = _writable_spv_cache()
 
 
 def find_slangc() -> Optional[str]:
