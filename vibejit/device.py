@@ -11,18 +11,29 @@ from __future__ import annotations
 import os
 from typing import Any
 
+_VIBEJIT_ACTIVE = False
+
 
 def is_vibejit_enabled() -> bool:
-    return os.environ.get("DEV", "").upper() == "VIBEJIT-CL" or os.environ.get("VIBEJIT", "0") == "1"
+    return (
+        _VIBEJIT_ACTIVE
+        or os.environ.get("DEV", "").upper() == "VIBEJIT-CL"
+        or os.environ.get("VIBEJIT", "0") == "1"
+    )
 
 
 def register_vibejit_device() -> bool:
     """
     Register `VIBEJIT-CL` as a tinygrad Device if tinygrad is installed in the Python environment.
-    Works with modern tinygrad `_Device.get_class` and read-only Nix store installs.
+    Aliases the real `CL` backend after latching `_VIBEJIT_ACTIVE` so all tinygrad `CL`
+    fast-paths (including buffer offsets) work identically.
     """
+    global _VIBEJIT_ACTIVE
+    if is_vibejit_enabled():
+        _VIBEJIT_ACTIVE = True
     try:
         from tinygrad.device import Device
+        from tinygrad.helpers import DEV
         from tinygrad.runtime.ops_cl import CLDevice
     except ImportError:
         return False
@@ -42,5 +53,13 @@ def register_vibejit_device() -> bool:
 
         dev_cls.get_class = _vibejit_get_class  # type: ignore[method-assign]
         dev_cls._vibejit_patched = True  # type: ignore[attr-defined]
+
+    if os.environ.get("DEV", "").upper() == "VIBEJIT-CL":
+        _VIBEJIT_ACTIVE = True
+        os.environ["DEV"] = "CL"
+        try:
+            DEV.value = "CL"
+        except Exception:
+            pass
 
     return True
