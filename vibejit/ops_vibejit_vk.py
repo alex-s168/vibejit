@@ -66,6 +66,8 @@ def _get_lib() -> ctypes.CDLL:
     lib.vj_device_name.restype = ctypes.c_char_p
     lib.vj_alloc.argtypes = [ctypes.c_uint64]
     lib.vj_alloc.restype = ctypes.c_void_p
+    lib.vj_offset.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
+    lib.vj_offset.restype = ctypes.c_void_p
     lib.vj_free.argtypes = [ctypes.c_void_p]
     lib.vj_copyin.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
     lib.vj_copyin.restype = ctypes.c_int
@@ -87,14 +89,31 @@ def _get_lib() -> ctypes.CDLL:
     return lib
 
 
-def build_vk_device_class():
-    """Construct tinygrad-compatible VibeJitVK classes lazily (only when tinygrad is installed)."""
+def _make_classes():
+    """Construct tinygrad-compatible VibeJitVK classes at module scope for multiprocessing pickling."""
     from tinygrad.device import Allocator, Compiled, Compiler
     from tinygrad.dtype import dtypes
     from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite
-    from tinygrad.uop.ops import AddrSpace, Ops, PatternMatcher, UOp, UPat
+    from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat
 
-    class VibeJitVKAllocator(Allocator):
+    return Allocator, Compiled, Compiler, dtypes, CStyleLanguage, base_rewrite, Ops, PatternMatcher, UOp, UPat
+
+
+try:
+    _Allocator, _Compiled, _Compiler, _dtypes, _CStyleLanguage, _base_rewrite, _Ops, _PatternMatcher, _UOp, _UPat = _make_classes()
+    _HAS_TINYGRAD = True
+except ImportError:
+    _HAS_TINYGRAD = False
+
+
+def build_vk_device_class():
+    if not _HAS_TINYGRAD:
+        raise RuntimeError("tinygrad is not installed in this Python environment")
+    return VibeJitVKDevice
+
+
+if _HAS_TINYGRAD:
+    class VibeJitVKAllocator(_Allocator):
         def _alloc(self, size: int, options: Any = None) -> int:
             lib = _get_lib()
             ptr = lib.vj_alloc(max(16, int(size)))
@@ -104,6 +123,12 @@ def build_vk_device_class():
 
         def _free(self, opaque: int, options: Any = None) -> None:
             _get_lib().vj_free(ctypes.c_void_p(opaque))
+
+        def _offset(self, buf: int, size: int, offset: int) -> int:
+            ptr = _get_lib().vj_offset(ctypes.c_void_p(buf), int(size), int(offset))
+            if not ptr:
+                raise MemoryError("vj_offset failed")
+            return int(ptr)
 
         def _copyin(self, dest: int, src: memoryview) -> None:
             buf = (ctypes.c_char * src.nbytes).from_buffer(src)
@@ -117,7 +142,7 @@ def build_vk_device_class():
             if rc != 0:
                 raise RuntimeError("vj_copyout failed")
 
-    class VibeJitVKCompiler(Compiler):
+    class VibeJitVKCompiler(_Compiler):
         def __init__(self) -> None:
             super().__init__("compile_vibejit_vk")
 
@@ -131,7 +156,7 @@ def build_vk_device_class():
                 _SPV_TO_SLANG[hashlib.sha256(spv_bytes).hexdigest()[:24]] = src
                 return spv_bytes
 
-    class VibeJitVKRenderer(CStyleLanguage):
+    class VibeJitVKRenderer(_CStyleLanguage):
         device = "VIBEJIT-VK"
         suffix = "SLANG"
         compiler = VibeJitVKCompiler()
@@ -147,34 +172,36 @@ def build_vk_device_class():
             "l": lambda x: f"int(gtid.{'xyz'[int(x)]})",
         }
         code_for_op = {
-            **CStyleLanguage.code_for_op,
-            Ops.WHERE: lambda a, b, c, dtype: f"(({a}) ? ({b}) : ({c}))",
-            Ops.RECIPROCAL: lambda a, dtype: f"(1.0 / ({a}))",
-            Ops.EXP2: lambda a, dtype: f"exp2({a})",
-            Ops.LOG2: lambda a, dtype: f"log2({a})",
-            Ops.SQRT: lambda a, dtype: f"sqrt({a})",
-            Ops.SIN: lambda a, dtype: f"sin({a})",
+            **_CStyleLanguage.code_for_op,
+            _Ops.WHERE: lambda a, b, c, dtype: f"(({a}) ? ({b}) : ({c}))",
+            _Ops.RECIPROCAL: lambda a, dtype: f"(1.0 / ({a}))",
+            _Ops.EXP2: lambda a, dtype: f"exp2({a})",
+            _Ops.LOG2: lambda a, dtype: f"log2({a})",
+            _Ops.SQRT: lambda a, dtype: f"sqrt({a})",
+            _Ops.SIN: lambda a, dtype: f"sin({a})",
         }
         type_map = {
-            dtypes.float: "float",
-            dtypes.int32: "int",
-            dtypes.uint32: "uint",
-            dtypes.bool: "bool",
-            dtypes.uchar: "uint",
-            dtypes.ushort: "uint",
-            dtypes.short: "int",
-            dtypes.char: "int",
+            _dtypes.float: "float",
+            _dtypes.int32: "int",
+            _dtypes.uint32: "uint",
+            _dtypes.bool: "bool",
+            _dtypes.uchar: "uint",
+            _dtypes.ushort: "uint",
+            _dtypes.short: "int",
+            _dtypes.char: "int",
         }
-        string_rewrite = PatternMatcher([
-            (UPat(Ops.INDEX, src=(UPat.var("b"), UPat.var("idx"))),
+        string_rewrite = _PatternMatcher([
+            (_UPat(_Ops.BITCAST, name="x"),
+             lambda ctx, x: f"bit_cast<{ctx.type_map.get(x.dtype, 'float')}>({ctx[x.src[0]]})"),
+            (_UPat(_Ops.INDEX, src=(_UPat.var("b"), _UPat.var("idx"))),
              lambda ctx, b, idx: f"{ctx[b]}[{ctx[idx]}]"),
-            (UPat.load(UPat.var("b"), UPat.var("v"), UPat.var("gate")),
+            (_UPat.load(_UPat.var("b"), _UPat.var("v"), _UPat.var("gate")),
              lambda ctx, b, v, gate: f"(({ctx[gate]}) ? ({ctx[b]}) : ({ctx[v]}))"),
-            (UPat.load(UPat.var("b")), lambda ctx, b: f"{ctx[b]}"),
-            (UPat.store(UPat.var("b"), UPat.var("v")), lambda ctx, b, v: f"{ctx[b]} = {ctx[v]};"),
-        ]) + base_rewrite
+            (_UPat.load(_UPat.var("b")), lambda ctx, b: f"{ctx[b]}"),
+            (_UPat.store(_UPat.var("b"), _UPat.var("v")), lambda ctx, b, v: f"{ctx[b]} = {ctx[v]};"),
+        ]) + _base_rewrite
 
-        def render_cast(self, u: UOp, val: str) -> str:
+        def render_cast(self, u: _UOp, val: str) -> str:
             t = self.type_map.get(u.dtype, "float")
             return f"{t}({val})"
 
@@ -182,13 +209,13 @@ def build_vk_device_class():
             self,
             function_name: str,
             kernel: list[str],
-            bufs: list[tuple[str, tuple[UOp, bool]]],
-            uops: list[UOp],
+            bufs: list[tuple[str, tuple[_UOp, bool]]],
+            uops: list[_UOp],
             prefix=None,
         ) -> str:
             local_size = [
                 u.src[0].ssimplify()
-                for u in sorted([u for u in uops if u.op is Ops.SPECIAL and u.arg[0] == "l"], key=lambda u: u.arg)
+                for u in sorted([u for u in uops if u.op is _Ops.SPECIAL and u.arg[0] == "l"], key=lambda u: u.arg)
             ]
             while len(local_size) < 3:
                 local_size.append(1)
@@ -446,7 +473,7 @@ def build_vk_device_class():
                 except Exception:
                     pass
 
-    class VibeJitVKDevice(Compiled):
+    class VibeJitVKDevice(_Compiled):
         def __init__(self, device: str) -> None:
             _get_lib()
             super().__init__(
@@ -455,5 +482,3 @@ def build_vk_device_class():
                 [VibeJitVKRenderer],
                 VibeJitVKProgram,
             )
-
-    return VibeJitVKDevice

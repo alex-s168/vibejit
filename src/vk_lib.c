@@ -41,7 +41,9 @@ typedef struct {
     VkBuffer buf;
     VkDeviceMemory mem;
     uint64_t size;
+    uint64_t offset;
     void* mapped;
+    int is_view;
 } VJBuf;
 
 typedef struct {
@@ -231,12 +233,27 @@ void* vj_alloc(uint64_t size) {
     return b;
 }
 
+void* vj_offset(void* ptr, uint64_t size, uint64_t offset) {
+    VJBuf* base = (VJBuf*)ptr;
+    if (!base) return NULL;
+    VJBuf* v = (VJBuf*)calloc(1, sizeof(VJBuf));
+    v->buf = base->buf;
+    v->mem = base->mem;
+    v->size = size;
+    v->offset = base->offset + offset;
+    v->mapped = base->mapped ? ((uint8_t*)base->mapped + offset) : NULL;
+    v->is_view = 1;
+    return v;
+}
+
 void vj_free(void* ptr) {
     if (!ptr) return;
     VJBuf* b = (VJBuf*)ptr;
-    if (b->mapped) vkUnmapMemory(g_ctx.dev, b->mem);
-    if (b->buf) vkDestroyBuffer(g_ctx.dev, b->buf, NULL);
-    if (b->mem) vkFreeMemory(g_ctx.dev, b->mem, NULL);
+    if (!b->is_view) {
+        if (b->mapped) vkUnmapMemory(g_ctx.dev, b->mem);
+        if (b->buf) vkDestroyBuffer(g_ctx.dev, b->buf, NULL);
+        if (b->mem) vkFreeMemory(g_ctx.dev, b->mem, NULL);
+    }
     free(b);
 }
 
@@ -350,7 +367,7 @@ double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push
     VkWriteDescriptorSet writes[MAX_BUFS];
     for (uint32_t i = 0; i < nbufs; i++) {
         VJBuf* b = (VJBuf*)bufs[i];
-        dbis[i] = (VkDescriptorBufferInfo){ b->buf, 0, VK_WHOLE_SIZE };
+        dbis[i] = (VkDescriptorBufferInfo){ b->buf, b->offset, b->size > 0 ? b->size : VK_WHOLE_SIZE };
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = p->ds,
