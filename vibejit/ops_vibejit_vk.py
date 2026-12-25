@@ -39,6 +39,7 @@ from .optimizer_hook import _export_live_result, _print_config_banner, maybe_lau
 from .tui import VibeJitTUI
 
 _LIB: Optional[ctypes.CDLL] = None
+_SPV_TO_SLANG: dict[str, str] = {}
 
 
 def _get_lib() -> ctypes.CDLL:
@@ -126,7 +127,9 @@ def build_vk_device_class():
                 ok, err, _cms = compile_slang_to_spv(src, spv_p)
                 if not ok:
                     raise RuntimeError(f"Slang compile failed:\n{err}")
-                return spv_p.read_bytes()
+                spv_bytes = spv_p.read_bytes()
+                _SPV_TO_SLANG[hashlib.sha256(spv_bytes).hexdigest()[:24]] = src
+                return spv_bytes
 
     class VibeJitVKRenderer(CStyleLanguage):
         device = "VIBEJIT-VK"
@@ -217,7 +220,8 @@ def build_vk_device_class():
             self.dev = dev
             self.name = getattr(obj, "name", "vk_kernel")
             self.spv = obj.lib if hasattr(obj, "lib") else bytes(obj)
-            self.src = ""
+            spv_hash = hashlib.sha256(self.spv).hexdigest()[:24]
+            self.src = _SPV_TO_SLANG.get(spv_hash, "")
             self.lib = _get_lib()
             self.pipe = None
             self.nbufs = -1
@@ -253,46 +257,183 @@ def build_vk_device_class():
         def _maybe_optimize(self, rawbufs: List[int], gws: Tuple[int, int, int]) -> None:
             _print_config_banner()
             maybe_launch_viewer()
-            if os.environ.get("VIBEJIT_AUTO", "1") == "0" and os.environ.get("VIBEJIT_AGENT", "0") != "1":
+            do_auto = os.environ.get("VIBEJIT_AUTO", "1") != "0"
+            do_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
+            if not do_auto and not do_agent:
                 return
 
             cache = VibeJitCache()
             k_name = "vk_" + hashlib.sha256((self.src or self.name).encode("utf-8")).hexdigest()[:6]
-            key = kernel_fingerprint(self.src, gws, (self.subgroup_size,), name=k_name, dtype_sig="native_vk")
+            agent_rounds = int(os.environ.get("VIBEJIT_AGENT_ROUNDS", "2")) if do_agent else 0
+            mode_sig = f"native_vk_slang|auto={int(do_auto)}|agent={int(do_agent)}|rounds={agent_rounds}"
+            key = kernel_fingerprint(self.src, gws, (self.subgroup_size,), name=k_name, dtype_sig=mode_sig)
+            tui_enabled = os.environ.get("VIBEJIT_TUI", "1") != "0"
+
             hit = cache.get(key)
             if hit and hit.get("ok"):
                 self.subgroup_size = int(hit.get("subgroup_size", 32))
+                spv_cache_file = cache.cache_dir / f"{key}.spv"
+                if spv_cache_file.exists():
+                    self.spv = spv_cache_file.read_bytes()
+                    self.pipe = None
+                if tui_enabled:
+                    t = VibeJitTUI(k_name, 1, HARD_BUDGET_USD, enabled=True)
+                    t.best_us = hit.get("best_us")
+                    t.total_cost_usd = load_budget().get("spent_usd", 0.0)
+                    t.finish(hit.get("winner", "cache"), hit.get("speedup", 1.0), cache_hit=True)
                 return
 
+            min_agent_us = float(os.environ.get("VIBEJIT_MIN_US", "15.0"))
             # Time baseline on real B580 hardware timestamps
             self.subgroup_size = 32
             base_us = self._dispatch(rawbufs, gws, measure=1)
+            run_agent_here = do_agent and base_us >= min_agent_us and bool(self.src)
+            planned_agent = agent_rounds if run_agent_here else 0
+
+            tui = VibeJitTUI(k_name, (2 if do_auto else 1) + planned_agent, HARD_BUDGET_USD, enabled=tui_enabled)
+            tui.total_cost_usd = load_budget().get("spent_usd", 0.0)
+            tui.update("base_sg32", True, base_us)
+
             best_us = base_us
             best_sg = 32
+            best_spv = self.spv
+            best_src = self.src
             winner = "base_sg32"
-            trials = [{"stage": "base_sg32", "time_us": round(base_us, 3), "ok": True}]
+            trials: List[dict] = [{"stage": "base_sg32", "time_us": round(base_us, 3), "ok": True}]
 
-            # Sweep real Xe2 VK_EXT_subgroup_size_control (SIMD16 vs SIMD32!)
-            self.subgroup_size = 16
-            sg16_us = self._dispatch(rawbufs, gws, measure=1)
-            trials.append({"stage": "sg16", "time_us": round(sg16_us, 3), "ok": sg16_us > 0})
-            if 0 < sg16_us < best_us:
-                best_us = sg16_us
-                best_sg = 16
-                winner = "sg16"
+            # Stage A: Sweep real Xe2 VK_EXT_subgroup_size_control (SIMD16 vs SIMD32)
+            if do_auto:
+                self.subgroup_size = 16
+                sg16_us = self._dispatch(rawbufs, gws, measure=1)
+                is_best = 0 < sg16_us < best_us
+                trials.append({"stage": "sg16", "time_us": round(sg16_us, 3), "ok": sg16_us > 0})
+                tui.update("sg16", sg16_us > 0, sg16_us if sg16_us > 0 else None, note="*BEST*" if is_best else "")
+                if is_best:
+                    best_us = sg16_us
+                    best_sg = 16
+                    winner = "sg16"
+                self.subgroup_size = best_sg
+
+            # Stage B: Expert-guided DeepSeek V4.1 Flash 1214 Slang patch-mode optimizer!
+            if run_agent_here and planned_agent > 0:
+                tricks = _load_tricks_doc()
+                xmx_guide_p = ROOT / "docs" / "xe2_xmx_dpas_guide.md"
+                xmx_guide = xmx_guide_p.read_text(encoding="utf-8").strip() if xmx_guide_p.exists() else ""
+                sys_prompt = (
+                    "You are an expert Intel Xe2 Slang/Vulkan kernel engineer optimizing a native `VIBEJIT-VK` kernel "
+                    "compiled via `slangc -target spirv -profile spirv_1_6 -O3` for Intel Arc B580 (BMG-G21, Mesa ANV 26.3.2).\n"
+                    "Output:\n"
+                    "1. ```json```: {\"hypothesis\": \"1-line Xe2 reason\", \"subgroup_size\": 16 or 32}\n"
+                    "2. Incremental SEARCH/REPLACE patch blocks OR a full Slang shader inside ```slang```.\n"
+                    "Keep exact `[[vk::binding(i, 0)]]` buffer bindings, entry `main`, and mathematical output!\n"
+                    f"\n---\n{tricks}\n\n---\n{xmx_guide}\n"
+                )
+                import time as _time
+                for r in range(1, planned_agent + 1):
+                    t0 = _time.time()
+                    user_msg = (
+                        f"Kernel `{k_name}` | Round {r}/{planned_agent} | Best: {best_us:.2f} us (base {base_us:.2f} us) | "
+                        f"grid={list(gws)} subgroup={best_sg}\n\n"
+                        f"Current Slang shader:\n```slang\n{best_src}\n```\n"
+                        "Propose a faster, numerically identical Slang optimization for Intel Arc B580 (Xe2)!"
+                    )
+                    try:
+                        text, meta = call_openrouter(
+                            [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}],
+                            model=ALLOWED_MODEL, temperature=0.3, max_tokens=3072,
+                        )
+                    except Exception as e:
+                        tui.update(f"agent-r{r}", False, None, note=str(e)[:28])
+                        trials.append({"stage": f"agent-r{r}", "ok": False, "error": str(e)[:120]})
+                        break
+
+                    obj = _extract_json(text) or {}
+                    hyp = str(obj.get("hypothesis", ""))
+                    cand_sg = int(obj.get("subgroup_size") or best_sg)
+                    if cand_sg not in (16, 32):
+                        cand_sg = best_sg
+                    cost = float(meta.get("cost_usd", 0.0))
+                    tot_cost = float(meta.get("total_spent_usd", tui.total_cost_usd))
+
+                    patched, _np = apply_glsl_patches(best_src, text)
+                    if patched is not None:
+                        cand_src = patched
+                    else:
+                        m = re.search(r"```(?:slang|hlsl|glsl)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+                        cand_src = (m.group(1).strip() + "\n") if (m and "void main" in m.group(1)) else None
+
+                    if not cand_src:
+                        tui.update(f"agent-r{r}", False, None, run_cost_usd=cost, total_cost_usd=tot_cost, note="no slang block")
+                        trials.append({"stage": f"agent-r{r}", "ok": False, "error": "no slang block", "cost_usd": cost})
+                        continue
+
+                    with tempfile.TemporaryDirectory(prefix="vj_ag_") as td:
+                        spv_p = Path(td) / "cand.spv"
+                        ok_c, err_c, _cms = compile_slang_to_spv(cand_src, spv_p)
+                        if not ok_c:
+                            tui.update(f"agent-r{r}", False, None, run_cost_usd=cost, total_cost_usd=tot_cost, note="slangc fail")
+                            trials.append({"stage": f"agent-r{r}", "ok": False, "error": err_c[:140], "cost_usd": cost, "hypothesis": hyp})
+                            continue
+                        cand_spv = spv_p.read_bytes()
+
+                    # Swap candidate pipeline and benchmark on real B580 hardware timestamps
+                    old_spv, old_sg = self.spv, self.subgroup_size
+                    try:
+                        self.spv = cand_spv
+                        self.subgroup_size = cand_sg
+                        self.pipe = None
+                        cand_us = self._dispatch(rawbufs, gws, measure=1)
+                        ok_r = cand_us > 0
+                    except Exception as e:
+                        cand_us = float("inf")
+                        ok_r = False
+                        trials.append({"stage": f"agent-r{r}", "ok": False, "error": str(e)[:120], "cost_usd": cost, "hypothesis": hyp})
+
+                    is_best = ok_r and cand_us < best_us
+                    if ok_r:
+                        trials.append({
+                            "stage": f"agent-r{r}", "ok": True, "time_us": round(cand_us, 3),
+                            "hypothesis": hyp, "cost_usd": cost, "elapsed_s": round(_time.time() - t0, 2),
+                        })
+                    tui.update(
+                        f"agent-r{r}", ok_r, cand_us if ok_r else None,
+                        run_cost_usd=cost, total_cost_usd=tot_cost,
+                        note="*BEST*" if is_best else hyp[:28],
+                    )
+                    if is_best:
+                        best_us = cand_us
+                        best_sg = cand_sg
+                        best_spv = cand_spv
+                        best_src = cand_src
+                        winner = f"agent-r{r}"
+                    else:
+                        self.spv = old_spv
+                        self.subgroup_size = old_sg
+                        self.pipe = None
+
+            self.spv = best_spv
             self.subgroup_size = best_sg
+            self.src = best_src
+            self.pipe = None
+            speedup = round(base_us / max(best_us, 1e-6), 3)
+            tui.finish(winner, speedup, cache_hit=False)
 
+            try:
+                (cache.cache_dir / f"{key}.spv").write_bytes(best_spv)
+            except OSError:
+                pass
             entry = {
                 "ok": True,
                 "name": k_name,
                 "key": key,
                 "base_us": round(base_us, 3),
                 "best_us": round(best_us, 3),
-                "speedup": round(base_us / max(best_us, 1e-6), 3),
+                "speedup": speedup,
                 "subgroup_size": best_sg,
                 "winner": winner,
                 "best_gws": list(gws),
-                "best_src": self.src,
+                "best_src": best_src,
+                "run_cost_usd": round(tui.run_cost_usd, 8),
                 "trials": trials,
             }
             cache.put(key, entry)
