@@ -130,7 +130,11 @@ def _export_live_result(name: str, entry: Dict[str, Any]) -> None:
                 "gflops": b_gf,
                 "sol_pct": b_sol,
                 "glsl": entry.get("best_src"),
-                "schedule": {"workgroup_size": entry.get("best_lws") or [1, 1, 1]},
+                "schedule": {
+                    "workgroup_size": entry.get("best_lws") or [1, 1, 1],
+                    "subgroup_size": entry.get("subgroup_size", 32),
+                    "loopstack_ir": entry.get("loopstack_ir", ""),
+                },
             },
             "trials": [
                 {

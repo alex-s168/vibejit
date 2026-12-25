@@ -35,6 +35,7 @@ from openrouter_agent import (
 )
 from slang_backend import compile_slang_to_spv
 from .cache import VibeJitCache, kernel_fingerprint
+from .loopstack_extract import extract_loopstack_ir
 from .optimizer_hook import _export_live_result, _print_config_banner, maybe_launch_viewer
 from .tui import VibeJitTUI
 
@@ -358,9 +359,11 @@ if _HAS_TINYGRAD:
                 import time as _time
                 for r in range(1, planned_agent + 1):
                     t0 = _time.time()
+                    ir_text, _ = extract_loopstack_ir(k_name, best_src, gws, best_sg)
                     user_msg = (
                         f"Kernel `{k_name}` | Round {r}/{planned_agent} | Best: {best_us:.2f} us (base {base_us:.2f} us) | "
                         f"grid={list(gws)} subgroup={best_sg}\n\n"
+                        f"LoopStack IR:\n```\n{ir_text}\n```\n\n"
                         f"Current Slang shader:\n```slang\n{best_src}\n```\n"
                         "Propose a faster, numerically identical Slang optimization for Intel Arc B580 (Xe2)!"
                     )
@@ -449,6 +452,7 @@ if _HAS_TINYGRAD:
                 (cache.cache_dir / f"{key}.spv").write_bytes(best_spv)
             except OSError:
                 pass
+            final_ir, final_sched = extract_loopstack_ir(k_name, best_src, gws, best_sg)
             entry = {
                 "ok": True,
                 "name": k_name,
@@ -459,7 +463,9 @@ if _HAS_TINYGRAD:
                 "subgroup_size": best_sg,
                 "winner": winner,
                 "best_gws": list(gws),
+                "best_lws": final_sched.get("workgroup_size"),
                 "best_src": best_src,
+                "loopstack_ir": final_ir,
                 "run_cost_usd": round(tui.run_cost_usd, 8),
                 "trials": trials,
             }
