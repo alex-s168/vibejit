@@ -39,7 +39,28 @@ def _writable_results_dir() -> Path:
 
 RESULTS_DIR = _writable_results_dir()
 VIEWER_LAUNCHER = ROOT / "viewer" / "run.sh"
+_LOCAL_VIEWER_FALLBACK = Path.home() / ".gemini/antigravity/scratch/loopnest-xe2/viewer/run.sh"
 _VIEWER_PROC: Optional[subprocess.Popen] = None
+_CFG_PRINTED = False
+
+
+def _print_config_banner() -> None:
+    """Print a single startup configuration line to stderr once per process."""
+    global _CFG_PRINTED
+    if _CFG_PRINTED or os.environ.get("VIBEJIT_TUI", "1") == "0":
+        return
+    _CFG_PRINTED = True
+    short_m = ALLOWED_MODEL.split("/")[-1]
+    has_key = "yes" if (os.environ.get("OPENROUTER_API_KEY") or (ROOT / ".env").exists()) else "no"
+    auto = os.environ.get("VIBEJIT_AUTO", "1")
+    agent = os.environ.get("VIBEJIT_AGENT", "0")
+    viewer = os.environ.get("VIBEJIT_VIEWER", "0")
+    max_c = os.environ.get("VIBEJIT_MAX_CANDS", "auto")
+    sys.stderr.write(
+        f"[VIBEJIT] cfg | dev={os.environ.get('DEV','?')} auto={auto} agent={agent} viewer={viewer} "
+        f"cands={max_c} model={short_m} key={has_key} budget=${HARD_BUDGET_USD:.2f} results={RESULTS_DIR}\n"
+    )
+    sys.stderr.flush()
 
 
 def maybe_launch_viewer() -> None:
@@ -49,16 +70,30 @@ def maybe_launch_viewer() -> None:
         return
     if _VIEWER_PROC is not None and _VIEWER_PROC.poll() is None:
         return
-    if VIEWER_LAUNCHER.exists():
+    launcher = None
+    if os.environ.get("VIBEJIT_VIEWER_BIN"):
+        launcher = Path(os.environ["VIBEJIT_VIEWER_BIN"])
+    elif (ROOT / "viewer" / "target" / "release" / "loopnest-viewer").exists() and VIEWER_LAUNCHER.exists():
+        launcher = VIEWER_LAUNCHER
+    elif _LOCAL_VIEWER_FALLBACK.exists():
+        launcher = _LOCAL_VIEWER_FALLBACK
+
+    if launcher and launcher.exists():
         try:
+            view_root = RESULTS_DIR.parent if RESULTS_DIR.name == "results" else ROOT
             _VIEWER_PROC = subprocess.Popen(
-                [str(VIEWER_LAUNCHER), "--root", str(ROOT)],
+                [str(launcher), "--root", str(view_root)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
+            sys.stderr.write(f"[VIBEJIT] viewer launched ({launcher}) -> watching {RESULTS_DIR}\n")
+            sys.stderr.flush()
         except Exception as e:
             sys.stderr.write(f"[VIBEJIT] warn: could not launch viewer: {e}\n")
+    else:
+        sys.stderr.write("[VIBEJIT] warn: VIBEJIT_VIEWER=1 set, but viewer binary not found (set VIBEJIT_VIEWER_BIN)\n")
+        sys.stderr.flush()
 
 
 def _export_live_result(name: str, entry: Dict[str, Any]) -> None:
@@ -152,6 +187,7 @@ def vibejit_optimize_program(
     bench_fn(candidate_src, gws, lws) -> (ok_and_verified, time_us, error_msg)
     """
     cache = cache or VibeJitCache()
+    _print_config_banner()
     maybe_launch_viewer()
     key = kernel_fingerprint(src, global_size, local_size, name=name)
     cached = cache.get(key)
@@ -299,6 +335,7 @@ def vibejit_beam_replacement(k: Any, rawbufs: List[Any], amt: int, allow_test_si
     # Fast cache check keyed by AST
     ast_key = str(getattr(getattr(k, "ast", None), "key", "")) or name
     key = kernel_fingerprint(ast_key, (amt,), None, name=name)
+    _print_config_banner()
     maybe_launch_viewer()
 
     if not disable_cache:
