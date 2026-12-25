@@ -1,21 +1,43 @@
 """
-Unified Native Vulkan 1.3 + Slang `tinygrad` Device (`DEV=VIBEJIT-VK`).
-Single clean module: libvibejit_vk.so runtime, VibeJitVKAllocator, VibeJitVKCompiler,
-VibeJitVKRenderer (module-scope picklable Slang emitter), VibeJitVKProgram, VibeJitVKDevice.
+Native Vulkan 1.3 + Slang `tinygrad` Device (`DEV=VIBEJIT-VK`) for vibejit v2.
+
+Key architectural improvements over v1:
+  1. Installs the pre-split LoopNest IR fusion hook (`fusion.install_fusion_hook`) right inside
+     tinygrad's `get_kernel_graph()` BEFORE `split_kernels()`.
+  2. Hooks `lower_and_compile` & `get_runtime` cleanly so every `VibeJitVKProgram` receives its
+     REAL pre-opt `Ops.SINK` AST, full `Ops.PROGRAM`, Slang source, `Estimates` (FLOPs/bytes),
+     and exact `outs`/`ins` buffer slots — never lost across `multiprocessing.Pool` or disk cache!
+  3. Never collides with tinygrad `BEAM` or `optimize_local_size` (`cache=False` search calls).
+  4. Profile-first execution: Step 0 runs fast default kernels with GPU timestamps to identify
+     the Pareto Top-K Hot Set; Step 1 tunes ONLY those Top-K unique kernels with real LoopNest
+     schedules + ReBAR numerical verification, hot-swapping winners across all live instances.
+  5. Batched Vulkan command buffer execution (`vj_sync`) eliminates hundreds of CPU-GPU stalls!
 """
 from __future__ import annotations
 
 import ctypes
 import hashlib
 import os
+import re
+import weakref
+from collections import defaultdict
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from .compiler import ROOT, compile_slang_to_spv, lookup_meta_for_spv, lookup_slang_for_spv, save_meta_for_spv
-from .optimizer import optimize_slang_kernel
+from .cache import VibeJitCache, kernel_fingerprint
+from .compiler import ROOT, compile_slang_to_spv, lookup_slang_for_spv
+from .fusion import install_fusion_hook
+from .ir import classify_uop_motif
+from .optimizer import optimize_hot_kernel, print_config_banner
+from .profiler import GLOBAL_PROFILER
+from .verifier import BufferVerifier
 
 _LIB: Optional[ctypes.CDLL] = None
-_SPV_TO_SLANG: dict[str, str] = {}
+_SPV_TO_SLANG: Dict[str, str] = {}
+_BUF_SIZES: Dict[int, int] = {}
+_PRG_KEY_TO_PREOPT_AST: Dict[bytes, Any] = {}
+_PRG_KEY_TO_RENDERER: Dict[bytes, Any] = {}
+_LIVE_PROGRAMS_BY_KEY: Dict[str, List[Any]] = defaultdict(list)
 _VIBEJIT_ACTIVE = False
 
 
@@ -30,10 +52,15 @@ def _get_lib() -> ctypes.CDLL:
         return _LIB
     lib_path = Path(os.environ.get("VIBEJIT_VK_LIB", ROOT / "build" / "libvibejit_vk.so"))
     if not lib_path.exists():
-        raise RuntimeError(
-            f"libvibejit_vk.so not found at {lib_path}. "
-            "Add `vibejit.packages.${system}.vk-lib` and export VIBEJIT_VK_LIB in flake.nix."
-        )
+        # Also check local build inside repo if VIBEJIT_VK_LIB not set
+        alt = ROOT / "runtime" / "libvibejit_vk.so"
+        if alt.exists():
+            lib_path = alt
+        else:
+            raise RuntimeError(
+                f"libvibejit_vk.so not found at {lib_path}. "
+                "Add `vibejit.packages.${system}.vk-lib` and export VIBEJIT_VK_LIB in flake.nix."
+            )
     lib = ctypes.CDLL(str(lib_path))
     lib.vj_init.restype = ctypes.c_int
     lib.vj_device_name.restype = ctypes.c_char_p
@@ -55,6 +82,12 @@ def _get_lib() -> ctypes.CDLL:
         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int,
     ]
     lib.vj_dispatch.restype = ctypes.c_double
+    if hasattr(lib, "vj_buf_size"):
+        lib.vj_buf_size.argtypes = [ctypes.c_void_p]
+        lib.vj_buf_size.restype = ctypes.c_uint64
+    if hasattr(lib, "vj_sync"):
+        lib.vj_sync.argtypes = []
+        lib.vj_sync.restype = None
     if lib.vj_init() != 0:
         raise RuntimeError("vj_init() failed — no Vulkan 1.3 compute device found")
     _LIB = lib
@@ -65,7 +98,7 @@ try:
     from tinygrad.device import Allocator as _Allocator, Compiled as _Compiled, Compiler as _Compiler
     from tinygrad.dtype import dtypes as _dtypes
     from tinygrad.renderer.cstyle import CStyleLanguage as _CStyleLanguage, base_rewrite as _base_rewrite
-    from tinygrad.uop.ops import Ops as _Ops, PatternMatcher as _PatternMatcher, UOp as _UOp, UPat as _UPat
+    from tinygrad.uop.ops import Ops as _Ops, PatternMatcher as _PatternMatcher, UOp as _UOp, UPat as _UPat, sym_infer as _sym_infer
     _HAS_TINYGRAD = True
 except ImportError:
     _HAS_TINYGRAD = False
@@ -74,18 +107,24 @@ except ImportError:
 if _HAS_TINYGRAD:
     class VibeJitVKAllocator(_Allocator):
         def _alloc(self, size: int, options: Any = None) -> int:
-            ptr = _get_lib().vj_alloc(max(16, int(size)))
+            sz = max(16, int(size))
+            ptr = _get_lib().vj_alloc(sz)
             if not ptr:
                 raise MemoryError(f"vj_alloc({size}) failed")
-            return int(ptr)
+            ip = int(ptr)
+            _BUF_SIZES[ip] = sz
+            return ip
 
         def _offset(self, buf: int, size: int, offset: int) -> int:
             ptr = _get_lib().vj_offset(ctypes.c_void_p(buf), int(size), int(offset))
             if not ptr:
                 raise MemoryError("vj_offset failed")
-            return int(ptr)
+            ip = int(ptr)
+            _BUF_SIZES[ip] = int(size)
+            return ip
 
         def _free(self, opaque: int, options: Any = None) -> None:
+            _BUF_SIZES.pop(int(opaque), None)
             _get_lib().vj_free(ctypes.c_void_p(opaque))
 
         def _copyin(self, dest: int, src: memoryview) -> None:
@@ -97,10 +136,12 @@ if _HAS_TINYGRAD:
             buf = (ctypes.c_char * dest.nbytes).from_buffer(dest)
             if _get_lib().vj_copyout(ctypes.c_void_p(src), buf, dest.nbytes, 0) != 0:
                 raise RuntimeError("vj_copyout failed")
+            # A host readback (e.g., loss.item()) marks a clean step boundary for Step-0 profiling!
+            GLOBAL_PROFILER.maybe_finish_profile_step()
 
     class VibeJitVKCompiler(_Compiler):
         def __init__(self) -> None:
-            super().__init__("compile_vibejit_vk")
+            super().__init__("compile_vibejit_vk_v3")
 
         def compile(self, src: str) -> bytes:
             ok, spv_bytes, err, _cms = compile_slang_to_spv(src)
@@ -118,6 +159,8 @@ if _HAS_TINYGRAD:
         has_local = True
         has_shared = True
         shared_max = 49152
+        smem_prefix = "groupshared "
+        smem_prefix_for_cast = False
         supports_float4 = False
         barrier = "GroupMemoryBarrierWithGroupSync();"
         code_for_workitem = {
@@ -135,6 +178,7 @@ if _HAS_TINYGRAD:
         }
         type_map = {
             _dtypes.float: "float",
+            _dtypes.half: "half",
             _dtypes.int32: "int",
             _dtypes.uint32: "uint",
             _dtypes.bool: "bool",
@@ -176,8 +220,8 @@ if _HAS_TINYGRAD:
                 f"[[vk::binding({bi}, 0)]] RWStructuredBuffer<{self.type_map.get(u.dtype.scalar() if hasattr(u.dtype, 'scalar') else u.dtype, 'float')}> {name};"
                 for bi, (name, (u, _)) in enumerate(bufs)
             ]
-            shared = [ln.replace("shared ", "groupshared ") for ln in kernel if "shared " in ln or "groupshared " in ln]
-            body = [ln for ln in kernel if "shared " not in ln and "groupshared " not in ln]
+            shared = [ln.strip() for ln in kernel if "groupshared " in ln]
+            body = [ln for ln in kernel if "groupshared " not in ln]
             return "\n".join([
                 "static const float INFINITY = asfloat(0x7f800000u);",
                 "static const float NAN = asfloat(0x7fc00000u);",
@@ -194,16 +238,136 @@ if _HAS_TINYGRAD:
         def __init__(self, dev: Any, obj: Any) -> None:
             self.dev = dev
             self.name = getattr(obj, "name", "vk_kernel")
-            self.spv = obj.lib if hasattr(obj, "lib") else bytes(obj)
+            self.spv = bytes(obj.lib) if hasattr(obj, "lib") else bytes(obj)
+
             spv_hash = hashlib.sha256(self.spv).hexdigest()[:24]
-            self.src = _SPV_TO_SLANG.get(spv_hash) or lookup_slang_for_spv(self.spv)
+            self.prog_key: str = spv_hash[:16]
+            self.src: str = _SPV_TO_SLANG.get(spv_hash) or lookup_slang_for_spv(self.spv)
+            self.prg_uop: Any = None
+            self.preopt_ast: Any = None
+            self.renderer: Any = None
+            self.outs: Tuple[int, ...] = (0,)
+            self.ins: Tuple[int, ...] = ()
+            self.buf_dtypes: Dict[int, str] = {}
+            self.flops: float = 0.0
+            self.bytes_moved: float = 0.0
+            self.motif: str = "generic"
+            self.is_search_candidate: bool = False
+
             self.lib = _get_lib()
             self.pipe = None
             self.nbufs = -1
             self.subgroup_size = 32
-            self._opt_done = False
+            self.override_gws_map: Dict[Tuple[int, int, int], Tuple[int, int, int]] = {}
+            self._tuned = False
 
-        def _dispatch_spv(self, spv: bytes, sg: int, rawbufs: List[int], gws: Tuple[int, int, int], measure: int = 0) -> float:
+        def attach_metadata(
+            self,
+            prg_uop: Any,
+            preopt_ast: Any = None,
+            renderer: Any = None,
+            is_search_candidate: bool = False,
+        ) -> None:
+            """Attach exact tinygrad UOp compiler metadata directly from `get_runtime`."""
+            self.prg_uop = prg_uop
+            self.preopt_ast = preopt_ast
+            self.renderer = renderer
+            self.is_search_candidate = is_search_candidate
+            if prg_uop is None:
+                return
+
+            self.prog_key = prg_uop.key.hex()[:16]
+            pinfo = prg_uop.arg
+            if hasattr(pinfo, "name") and pinfo.name:
+                self.name = re.sub(r"\x1b\[[0-9;]*m", "", str(pinfo.name))
+            if hasattr(pinfo, "outs"):
+                self.outs = tuple(int(i) for i in pinfo.outs)
+            if hasattr(pinfo, "ins"):
+                self.ins = tuple(int(i) for i in pinfo.ins)
+
+            # Extract exact Slang source directly from Ops.SOURCE (even on tinygrad disk cache hits!)
+            for s in prg_uop.src:
+                if s.op is _Ops.SOURCE and s.arg:
+                    self.src = str(s.arg)
+                    break
+
+            # Extract exact FLOPs, bytes_moved, motif, and buffer dtypes from Ops.SINK
+            sink = prg_uop.src[0] if prg_uop.src else None
+            if sink is not None:
+                est = getattr(getattr(sink, "arg", None), "estimates", None)
+                if est is not None:
+                    try:
+                        self.flops = float(_sym_infer(est.ops, {}))
+                        self.bytes_moved = float(_sym_infer(est.mem, {}))
+                    except Exception:
+                        pass
+                nodes = list(sink.toposort())
+                self.motif = classify_uop_motif(nodes)
+                for u in nodes:
+                    if u.op is _Ops.PARAM and getattr(u.arg, "slot", -1) >= 0:
+                        self.buf_dtypes[int(u.arg.slot)] = str(
+                            u.dtype.name if hasattr(u.dtype, "name") else u.dtype
+                        )
+
+            if not is_search_candidate:
+                _LIVE_PROGRAMS_BY_KEY[self.prog_key].append(weakref.ref(self))
+                self._try_preload_cache()
+
+        def _try_preload_cache(self) -> None:
+            """If this kernel already has a verified tuned winner on disk, load it immediately!"""
+            if self.prg_uop is None:
+                return
+            do_auto = os.environ.get("VIBEJIT_AUTO", "1") != "0"
+            do_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
+            if not do_auto and not do_agent:
+                return
+            try:
+                gs_raw, ls_raw = self.prg_uop.arg.launch_dims({})
+                gws = (int(gs_raw[0]), int(gs_raw[1]) if len(gs_raw) > 1 else 1, int(gs_raw[2]) if len(gs_raw) > 2 else 1)
+                lws = (int(ls_raw[0]), int(ls_raw[1]) if len(ls_raw) > 1 else 1, int(ls_raw[2]) if len(ls_raw) > 2 else 1) if ls_raw else (1, 1, 1)
+            except Exception:
+                return
+
+            auto_trials = int(os.environ.get("VIBEJIT_AUTO_TRIALS", "14")) if do_auto else 1
+            agent_rounds = int(os.environ.get("VIBEJIT_AGENT_ROUNDS", "2")) if do_agent else 0
+            cache = VibeJitCache()
+            for allow_a, ar in ((do_agent, agent_rounds), (False, 0)):
+                mode_sig = f"vk_v2|auto={int(do_auto)}:{auto_trials}|agent={int(allow_a)}:{ar}"
+                fp = kernel_fingerprint(self.prog_key or self.src, gws, lws, name=self.name, dtype_sig=mode_sig)
+                hit = cache.get(fp)
+                if hit and hit.get("ok") and hit.get("verified", True):
+                    spv = cache.load_spv(fp)
+                    if spv:
+                        bg = hit.get("best_gws") or list(gws)
+                        self.apply_tuned(spv, int(hit.get("subgroup_size", 32)), gws, (int(bg[0]), int(bg[1]), int(bg[2])), hit.get("best_src", self.src))
+                        GLOBAL_PROFILER.mark_tuned(self.prog_key)
+                        return
+
+        def apply_tuned(
+            self,
+            spv: bytes,
+            sg: int,
+            orig_gws: Tuple[int, int, int],
+            tuned_gws: Tuple[int, int, int],
+            src: str,
+        ) -> None:
+            self.spv = spv
+            self.subgroup_size = sg
+            self.src = src
+            self.override_gws_map[orig_gws] = tuned_gws
+            self._tuned = True
+            if self.pipe is not None:
+                self.lib.vj_pipe_destroy(self.pipe)
+                self.pipe = None
+
+        def _dispatch_spv(
+            self,
+            spv: bytes,
+            sg: int,
+            rawbufs: List[int],
+            gws: Tuple[int, int, int],
+            measure: int = 1,
+        ) -> float:
             nbufs = len(rawbufs)
             spv_buf = ctypes.create_string_buffer(spv, len(spv))
             pipe = self.lib.vj_pipe_create(spv_buf, len(spv), nbufs, 0, sg)
@@ -223,46 +387,109 @@ if _HAS_TINYGRAD:
             spv_buf = ctypes.create_string_buffer(self.spv, len(self.spv))
             self.pipe = self.lib.vj_pipe_create(spv_buf, len(self.spv), nbufs, 0, self.subgroup_size)
             if not self.pipe:
-                raise RuntimeError(f"vj_pipe_create failed for {self.name}")
+                raise RuntimeError(f"vj_pipe_create failed for {self.name} (nbufs={nbufs})")
             self.nbufs = nbufs
 
-        def __call__(self, *bufs: int, global_size=(1, 1, 1), local_size=(1, 1, 1), vals=(), wait: bool = False, timeout: Any = None):
-            gws = (int(global_size[0]), int(global_size[1]) if len(global_size) > 1 else 1, int(global_size[2]) if len(global_size) > 2 else 1)
+        def _run_hot_tuning(
+            self,
+            rawbufs: List[int],
+            gws: Tuple[int, int, int],
+            lws: Tuple[int, int, int],
+        ) -> None:
+            verifier = BufferVerifier(
+                lib=self.lib,
+                rawbufs=rawbufs,
+                out_slots=self.outs,
+                buf_dtypes=self.buf_dtypes,
+                buf_sizes=_BUF_SIZES,
+            )
+            rank, total_hot = GLOBAL_PROFILER.hot_rank(self.prog_key)
+            share = GLOBAL_PROFILER.share_pct(self.prog_key)
+            prof = GLOBAL_PROFILER.profiles.get(self.prog_key)
+            calls = prof.calls if prof else 1
+
+            best_spv, best_sg, best_gws, best_src = optimize_hot_kernel(
+                name=self.name,
+                prog_key=self.prog_key,
+                slang_src=self.src,
+                base_spv=self.spv,
+                gws=gws,
+                lws=lws,
+                dispatch_fn=lambda spv, sg, cgws: self._dispatch_spv(spv, sg, rawbufs, cgws, measure=1),
+                verifier=verifier,
+                preopt_ast=self.preopt_ast,
+                prg_uop=self.prg_uop,
+                renderer=self.renderer,
+                outs=self.outs,
+                ins=self.ins,
+                flops=self.flops,
+                bytes_moved=self.bytes_moved,
+                hot_rank=rank,
+                hot_total=total_hot,
+                share_pct=share,
+                calls=calls,
+            )
+            GLOBAL_PROFILER.mark_tuned(self.prog_key)
+
+            # Hot-swap ALL live VibeJitVKProgram instances sharing this prog_key!
+            alive = []
+            for ref in _LIVE_PROGRAMS_BY_KEY.get(self.prog_key, []):
+                prog = ref()
+                if prog is not None:
+                    prog.apply_tuned(best_spv, best_sg, gws, best_gws, best_src)
+                    alive.append(ref)
+            _LIVE_PROGRAMS_BY_KEY[self.prog_key] = alive
+            if not self._tuned:
+                self.apply_tuned(best_spv, best_sg, gws, best_gws, best_src)
+
+        def __call__(
+            self,
+            *bufs: int,
+            global_size=(1, 1, 1),
+            local_size=(1, 1, 1),
+            vals=(),
+            wait: bool = False,
+            timeout: Any = None,
+        ):
+            gws = (
+                int(global_size[0]),
+                int(global_size[1]) if len(global_size) > 1 else 1,
+                int(global_size[2]) if len(global_size) > 2 else 1,
+            )
+            lws = (
+                int(local_size[0]),
+                int(local_size[1]) if len(local_size) > 1 else 1,
+                int(local_size[2]) if len(local_size) > 2 else 1,
+            ) if local_size else (1, 1, 1)
             rawbufs = list(bufs)
-            if not self._opt_done and self.src:
-                self._opt_done = True
-                k_name = "vk_" + hashlib.sha256(self.src.encode("utf-8")).hexdigest()[:6]
-                # Estimate real FLOPs & memory bytes from rendered Slang + buffer signature / dispatch grid
-                meta = lookup_meta_for_spv(self.spv)
-                est_flops = float(meta.get("flops", 0.0))
-                est_bytes = float(meta.get("bytes", 0.0))
-                if est_flops <= 0 or est_bytes <= 0:
-                    elems = max(1, gws[0] * gws[1] * gws[2])
-                    # Count buffer accesses and arithmetic ops per thread from Slang source
-                    n_loads = max(1, self.src.count("["))
-                    n_alu = max(1, sum(self.src.count(op) for op in (" + ", " - ", " * ", " / ", "exp2(", "log2(", "sqrt(", "sin(", "fma(")))
-                    # Multiply by total threads (grid * numthreads)
-                    import re as _re
-                    nt = _re.search(r"numthreads\((\d+),\s*(\d+),\s*(\d+)\)", self.src)
-                    wg_thr = (int(nt.group(1)) * int(nt.group(2)) * int(nt.group(3))) if nt else 1
-                    est_flops = float(elems * wg_thr * n_alu)
-                    est_bytes = float(elems * wg_thr * n_loads * 4)
-                    save_meta_for_spv(self.spv, {"flops": est_flops, "bytes": est_bytes})
 
-                best_spv, best_sg, best_src = optimize_slang_kernel(
-                    k_name, self.src, self.spv, gws,
-                    lambda spv, sg: self._dispatch_spv(spv, sg, rawbufs, gws, measure=1),
-                    flops=est_flops, bytes_moved=est_bytes,
-                )
-                if best_spv != self.spv or best_sg != self.subgroup_size:
-                    self.spv, self.subgroup_size, self.src = best_spv, best_sg, best_src
-                    if self.pipe is not None:
-                        self.lib.vj_pipe_destroy(self.pipe)
-                        self.pipe = None
+            # Never interfere with tinygrad's BEAM or optimize_local_size timing calls!
+            if not self.is_search_candidate:
+                do_opt = (os.environ.get("VIBEJIT_AUTO", "1") != "0") or (os.environ.get("VIBEJIT_AGENT", "0") == "1")
+                if do_opt and not self._tuned and GLOBAL_PROFILER.should_tune_now(self.prog_key):
+                    self._run_hot_tuning(rawbufs, gws, lws)
+                    # Note: _run_hot_tuning already left golden/verified outputs in `rawbufs`!
+                    return 0.0 if wait else None
 
+            eff_gws = self.override_gws_map.get(gws, gws)
             self._ensure_pipe(len(rawbufs))
             arr = (ctypes.c_void_p * max(1, len(rawbufs)))(*[ctypes.c_void_p(b) for b in rawbufs])
-            t_us = float(self.lib.vj_dispatch(self.pipe, arr, len(rawbufs), None, 0, gws[0], gws[1], gws[2], 1 if wait else 0))
+
+            # Measure GPU timestamps ONLY when explicitly asked OR during fast Step-0 profiling pass
+            do_profile = (
+                not self.is_search_candidate
+                and GLOBAL_PROFILER.is_profiling()
+                and ((os.environ.get("VIBEJIT_AUTO", "1") != "0") or (os.environ.get("VIBEJIT_AGENT", "0") == "1"))
+            )
+            measure = 1 if (wait or do_profile) else 0
+            t_us = float(
+                self.lib.vj_dispatch(
+                    self.pipe, arr, len(rawbufs), None, 0,
+                    eff_gws[0], eff_gws[1], eff_gws[2], measure,
+                )
+            )
+            if do_profile and t_us > 0:
+                GLOBAL_PROFILER.record(self.prog_key, self.name, t_us, gws, len(rawbufs), motif=self.motif)
             return t_us * 1e-6 if wait else None
 
         def __del__(self) -> None:
@@ -277,15 +504,23 @@ if _HAS_TINYGRAD:
             _get_lib()
             super().__init__(device, VibeJitVKAllocator(self), [VibeJitVKRenderer], VibeJitVKProgram)
 
+        def synchronize(self) -> None:
+            lib = _get_lib()
+            if hasattr(lib, "vj_sync"):
+                lib.vj_sync()
+            GLOBAL_PROFILER.maybe_finish_profile_step()
+
 
 def register_vibejit_device() -> bool:
-    """Register native `DEV=VIBEJIT-VK` in tinygrad."""
+    """Register native `DEV=VIBEJIT-VK` + pre-split LoopNest fusion + profile-first tuning hooks."""
     global _VIBEJIT_ACTIVE
     if is_vibejit_enabled():
         _VIBEJIT_ACTIVE = True
     if not _HAS_TINYGRAD:
         return False
     from tinygrad.device import Device
+
+    print_config_banner()
 
     if "VIBEJIT-VK" not in getattr(Device, "_devices", []):
         Device._devices.append("VIBEJIT-VK")
@@ -302,25 +537,57 @@ def register_vibejit_device() -> bool:
         dev_cls.get_class = _vibejit_get_class  # type: ignore[method-assign]
         dev_cls._vibejit_patched = True  # type: ignore[attr-defined]
 
-    # Hook lower_and_compile once so the TUI ETA automatically knows tinygrad's exact kernel count
+    # 1. Install pre-split LoopNest IR fusion hook inside tinygrad.schedule.rangeify.get_kernel_graph!
+    install_fusion_hook()
+
+    # 2. Hook lower_and_compile + get_runtime so every VibeJitVKProgram gets exact UOp metadata
     try:
         import tinygrad.engine.realize as tg_realize
-        from .tui import set_session_total
-        if not getattr(tg_realize, "_vibejit_count_patched", False):
-            orig_lac = tg_realize.lower_and_compile
 
-            def _counting_lac(linear: Any):
+        if not getattr(tg_realize, "_vibejit_v2_patched", False):
+            orig_lac = tg_realize.lower_and_compile
+            orig_get_runtime = tg_realize.get_runtime
+
+            def _vibejit_lac(linear: Any):
+                # Capture (preopt_ast, renderer) BEFORE lower_and_compile compiles them
+                pre_map = []
                 try:
-                    from tinygrad.uop.ops import Ops
-                    n_k = sum(1 for u in linear.src if u.op is Ops.CALL)
-                    if n_k > 0:
-                        set_session_total(n_k)
+                    ar = {
+                        c: a
+                        for c in linear.toposort()
+                        if c.op is _Ops.CALL and (a := tg_realize._get_call_to_compile(c)) is not None
+                    }
+                    for _c, (ast_in, ren) in ar.items():
+                        key = tg_realize.to_program_key(ast_in, ren)
+                        pre_map.append((key, ast_in, ren))
                 except Exception:
                     pass
-                return orig_lac(linear)
 
-            tg_realize.lower_and_compile = _counting_lac  # type: ignore[assignment]
-            tg_realize._vibejit_count_patched = True  # type: ignore[attr-defined]
+                res = orig_lac(linear)
+
+                for key, ast_in, ren in pre_map:
+                    prg = tg_realize.to_program_cache.get(key)
+                    if prg is not None and getattr(ast_in, "op", None) is _Ops.SINK:
+                        _PRG_KEY_TO_PREOPT_AST[prg.key] = ast_in
+                        _PRG_KEY_TO_RENDERER[prg.key] = ren
+                return res
+
+            def _vibejit_get_runtime(device: str, ast: Any, cache: bool = True):
+                rt = orig_get_runtime(device, ast, cache=cache)
+                if isinstance(rt, VibeJitVKProgram) and getattr(rt, "prg_uop", None) is None:
+                    preopt = _PRG_KEY_TO_PREOPT_AST.get(ast.key)
+                    ren = _PRG_KEY_TO_RENDERER.get(ast.key) or Device[device].renderer
+                    rt.attach_metadata(
+                        prg_uop=ast,
+                        preopt_ast=preopt,
+                        renderer=ren,
+                        is_search_candidate=(not cache),
+                    )
+                return rt
+
+            tg_realize.lower_and_compile = _vibejit_lac  # type: ignore[assignment]
+            tg_realize.get_runtime = _vibejit_get_runtime  # type: ignore[assignment]
+            tg_realize._vibejit_v2_patched = True  # type: ignore[attr-defined]
     except Exception:
         pass
     return True

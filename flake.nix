@@ -16,10 +16,10 @@
         libGL
         wayland
         libxkbcommon
-        xorg.libX11
-        xorg.libXcursor
-        xorg.libXrandr
-        xorg.libXi
+        libx11
+        libxcursor
+        libxrandr
+        libxi
       ];
       vkLibPkg = pkgs.stdenv.mkDerivation {
         pname = "libvibejit-vk";

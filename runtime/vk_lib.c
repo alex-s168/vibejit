@@ -1,17 +1,20 @@
 /*
- * libvibejit_vk.so — Minimal in-process Vulkan 1.3 Compute Runtime for Intel Arc B580 (Xe2 / Mesa ANV).
+ * libvibejit_vk.so — Fast in-process Vulkan 1.3 Compute Runtime for Intel Arc B580 (Xe2 / Mesa ANV).
  *
- * Exposes a flat C ABI for Python ctypes (zero subprocess overhead!):
- *   int      vj_init(void);
- *   void*    vj_alloc(uint64_t size);
- *   void     vj_free(void* ptr);
- *   int      vj_copyin(void* ptr, const void* src, uint64_t size, uint64_t offset);
- *   int      vj_copyout(void* ptr, void* dst, uint64_t size, uint64_t offset);
- *   void*    vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_t push_size, uint32_t subgroup_size);
- *   void     vj_pipe_destroy(void* pipe);
- *   double   vj_dispatch(void* pipe, void** bufs, uint32_t nbufs, const void* push, uint32_t push_size,
- *                        uint32_t gx, uint32_t gy, uint32_t gz, int measure_gpu_ts);
+ * Flat C ABI for Python ctypes (zero subprocess overhead, ReBAR zero-copy verify, batched async dispatch):
+ *   int         vj_init(void);
  *   const char* vj_device_name(void);
+ *   void*       vj_alloc(uint64_t size);
+ *   void*       vj_offset(void* ptr, uint64_t size, uint64_t offset);
+ *   uint64_t    vj_buf_size(void* ptr);
+ *   void        vj_free(void* ptr);
+ *   int         vj_copyin(void* ptr, const void* src, uint64_t size, uint64_t offset);
+ *   int         vj_copyout(void* ptr, void* dst, uint64_t size, uint64_t offset);
+ *   void*       vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_t push_size, uint32_t subgroup_size);
+ *   void        vj_pipe_destroy(void* pipe);
+ *   void        vj_sync(void);
+ *   double      vj_dispatch(void* pipe, void** bufs, uint32_t nbufs, const void* push, uint32_t push_size,
+ *                           uint32_t gx, uint32_t gy, uint32_t gz, int measure_gpu_ts);
  */
 #define _POSIX_C_SOURCE 200809L
 #include <vulkan/vulkan.h>
@@ -20,7 +23,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_BUFS 32
+#define MAX_BUFS 64
+#define BATCH_MAX_DISPATCHES 128
+#define BATCH_MAX_DESCS (BATCH_MAX_DISPATCHES * 16)
 
 typedef struct {
     VkInstance inst;
@@ -29,11 +34,15 @@ typedef struct {
     VkQueue queue;
     uint32_t qf;
     VkCommandPool cmd_pool;
-    VkCommandBuffer cmd;
+    VkCommandBuffer cmd;        /* sync / measured single dispatch */
+    VkCommandBuffer batch_cmd;  /* async batched compute dispatches */
+    VkDescriptorPool batch_dpool;
     VkQueryPool qpool;
     VkPhysicalDeviceMemoryProperties mp;
     VkPhysicalDeviceProperties props;
     int ext_sg_ctrl;
+    int batch_open;
+    uint32_t batch_count;
     int ready;
 } VJCtx;
 
@@ -71,6 +80,21 @@ static int has_ext(const VkExtensionProperties* exts, uint32_t n, const char* na
     for (uint32_t i = 0; i < n; i++)
         if (strcmp(exts[i].extensionName, name) == 0) return 1;
     return 0;
+}
+
+void vj_sync(void) {
+    if (!g_ctx.ready || !g_ctx.batch_open) return;
+    vkEndCommandBuffer(g_ctx.batch_cmd);
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &g_ctx.batch_cmd
+    };
+    vkQueueSubmit(g_ctx.queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(g_ctx.queue);
+    vkResetDescriptorPool(g_ctx.dev, g_ctx.batch_dpool, 0);
+    g_ctx.batch_open = 0;
+    g_ctx.batch_count = 0;
 }
 
 int vj_init(void) {
@@ -180,21 +204,35 @@ int vj_init(void) {
     };
     if (vkCreateCommandPool(g_ctx.dev, &cpci, NULL, &g_ctx.cmd_pool) != VK_SUCCESS) return -4;
 
+    VkCommandBuffer cbs[2];
     VkCommandBufferAllocateInfo cbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = g_ctx.cmd_pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1
+        .commandBufferCount = 2
     };
-    if (vkAllocateCommandBuffers(g_ctx.dev, &cbai, &g_ctx.cmd) != VK_SUCCESS) return -5;
+    if (vkAllocateCommandBuffers(g_ctx.dev, &cbai, cbs) != VK_SUCCESS) return -5;
+    g_ctx.cmd = cbs[0];
+    g_ctx.batch_cmd = cbs[1];
+
+    VkDescriptorPoolSize bdps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, BATCH_MAX_DESCS };
+    VkDescriptorPoolCreateInfo bdpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = BATCH_MAX_DISPATCHES,
+        .poolSizeCount = 1,
+        .pPoolSizes = &bdps
+    };
+    if (vkCreateDescriptorPool(g_ctx.dev, &bdpci, NULL, &g_ctx.batch_dpool) != VK_SUCCESS) return -6;
 
     VkQueryPoolCreateInfo qpci = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP,
         .queryCount = 2
     };
-    if (vkCreateQueryPool(g_ctx.dev, &qpci, NULL, &g_ctx.qpool) != VK_SUCCESS) return -6;
+    if (vkCreateQueryPool(g_ctx.dev, &qpci, NULL, &g_ctx.qpool) != VK_SUCCESS) return -7;
 
+    g_ctx.batch_open = 0;
+    g_ctx.batch_count = 0;
     g_ctx.ready = 1;
     return 0;
 }
@@ -218,7 +256,6 @@ void* vj_alloc(uint64_t size) {
     if (vkCreateBuffer(g_ctx.dev, &bi, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(g_ctx.dev, b->buf, &mr);
-    // Prefer host-visible + coherent (+ device-local if ReBAR!) for instant zero-copy copyin/copyout
     int mt = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (mt < 0) mt = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (mt < 0) { vkDestroyBuffer(g_ctx.dev, b->buf, NULL); free(b); return NULL; }
@@ -246,8 +283,14 @@ void* vj_offset(void* ptr, uint64_t size, uint64_t offset) {
     return v;
 }
 
+uint64_t vj_buf_size(void* ptr) {
+    VJBuf* b = (VJBuf*)ptr;
+    return b ? b->size : 0;
+}
+
 void vj_free(void* ptr) {
     if (!ptr) return;
+    vj_sync();
     VJBuf* b = (VJBuf*)ptr;
     if (!b->is_view) {
         if (b->mapped) vkUnmapMemory(g_ctx.dev, b->mem);
@@ -258,6 +301,7 @@ void vj_free(void* ptr) {
 }
 
 int vj_copyin(void* ptr, const void* src, uint64_t size, uint64_t offset) {
+    vj_sync();
     VJBuf* b = (VJBuf*)ptr;
     if (!b || !b->mapped) return -1;
     memcpy((uint8_t*)b->mapped + offset, src, (size_t)size);
@@ -265,6 +309,7 @@ int vj_copyin(void* ptr, const void* src, uint64_t size, uint64_t offset) {
 }
 
 int vj_copyout(void* ptr, void* dst, uint64_t size, uint64_t offset) {
+    vj_sync();
     VJBuf* b = (VJBuf*)ptr;
     if (!b || !b->mapped) return -1;
     memcpy(dst, (const uint8_t*)b->mapped + offset, (size_t)size);
@@ -299,7 +344,11 @@ void* vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_
         .bindingCount = nbufs,
         .pBindings = bindings
     };
-    if (vkCreateDescriptorSetLayout(g_ctx.dev, &dslci, NULL, &p->dsl) != VK_SUCCESS) return NULL;
+    if (vkCreateDescriptorSetLayout(g_ctx.dev, &dslci, NULL, &p->dsl) != VK_SUCCESS) {
+        vkDestroyShaderModule(g_ctx.dev, p->sm, NULL);
+        free(p);
+        return NULL;
+    }
 
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size };
     VkPipelineLayoutCreateInfo plci = {
@@ -309,7 +358,12 @@ void* vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_
         .pushConstantRangeCount = push_size > 0 ? 1 : 0,
         .pPushConstantRanges = push_size > 0 ? &pcr : NULL
     };
-    if (vkCreatePipelineLayout(g_ctx.dev, &plci, NULL, &p->pl) != VK_SUCCESS) return NULL;
+    if (vkCreatePipelineLayout(g_ctx.dev, &plci, NULL, &p->pl) != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(g_ctx.dev, p->dsl, NULL);
+        vkDestroyShaderModule(g_ctx.dev, p->sm, NULL);
+        free(p);
+        return NULL;
+    }
 
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
@@ -327,7 +381,13 @@ void* vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_
         .stage = ssci,
         .layout = p->pl
     };
-    if (vkCreateComputePipelines(g_ctx.dev, VK_NULL_HANDLE, 1, &cpci, NULL, &p->pipe) != VK_SUCCESS) return NULL;
+    if (vkCreateComputePipelines(g_ctx.dev, VK_NULL_HANDLE, 1, &cpci, NULL, &p->pipe) != VK_SUCCESS) {
+        vkDestroyPipelineLayout(g_ctx.dev, p->pl, NULL);
+        vkDestroyDescriptorSetLayout(g_ctx.dev, p->dsl, NULL);
+        vkDestroyShaderModule(g_ctx.dev, p->sm, NULL);
+        free(p);
+        return NULL;
+    }
 
     VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nbufs > 0 ? nbufs : 1 };
     VkDescriptorPoolCreateInfo dpci = {
@@ -349,6 +409,7 @@ void* vj_pipe_create(const void* spv, uint64_t spv_size, uint32_t nbufs, uint32_
 
 void vj_pipe_destroy(void* ptr) {
     if (!ptr) return;
+    vj_sync();
     VJPipe* p = (VJPipe*)ptr;
     if (p->dpool) vkDestroyDescriptorPool(g_ctx.dev, p->dpool, NULL);
     if (p->pipe) vkDestroyPipeline(g_ctx.dev, p->pipe, NULL);
@@ -358,11 +419,7 @@ void vj_pipe_destroy(void* ptr) {
     free(p);
 }
 
-double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push, uint32_t push_size,
-                   uint32_t gx, uint32_t gy, uint32_t gz, int measure_gpu_ts) {
-    VJPipe* p = (VJPipe*)pipe_ptr;
-    if (!p || !g_ctx.ready) return -1.0;
-
+static void update_desc_set(VkDescriptorSet ds, void** bufs, uint32_t nbufs) {
     VkDescriptorBufferInfo dbis[MAX_BUFS];
     VkWriteDescriptorSet writes[MAX_BUFS];
     for (uint32_t i = 0; i < nbufs; i++) {
@@ -370,7 +427,7 @@ double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push
         dbis[i] = (VkDescriptorBufferInfo){ b->buf, b->offset, b->size > 0 ? b->size : VK_WHOLE_SIZE };
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = p->ds,
+            .dstSet = ds,
             .dstBinding = i,
             .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -378,6 +435,63 @@ double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push
         };
     }
     if (nbufs > 0) vkUpdateDescriptorSets(g_ctx.dev, nbufs, writes, 0, NULL);
+}
+
+double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push, uint32_t push_size,
+                   uint32_t gx, uint32_t gy, uint32_t gz, int measure_gpu_ts) {
+    VJPipe* p = (VJPipe*)pipe_ptr;
+    if (!p || !g_ctx.ready || nbufs > MAX_BUFS) return -1.0;
+
+    if (!measure_gpu_ts) {
+        /* Batched async compute dispatch: eliminates per-kernel vkQueueWaitIdle stalls */
+        if (g_ctx.batch_open && g_ctx.batch_count >= BATCH_MAX_DISPATCHES) {
+            vj_sync();
+        }
+        if (!g_ctx.batch_open) {
+            vkResetCommandBuffer(g_ctx.batch_cmd, 0);
+            VkCommandBufferBeginInfo bi = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+            };
+            vkBeginCommandBuffer(g_ctx.batch_cmd, &bi);
+            g_ctx.batch_open = 1;
+            g_ctx.batch_count = 0;
+        }
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        if (nbufs > 0) {
+            VkDescriptorSetAllocateInfo dsai = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = g_ctx.batch_dpool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &p->dsl
+            };
+            if (vkAllocateDescriptorSets(g_ctx.dev, &dsai, &ds) != VK_SUCCESS) {
+                vj_sync();
+                return vj_dispatch(pipe_ptr, bufs, nbufs, push, push_size, gx, gy, gz, 0);
+            }
+            update_desc_set(ds, bufs, nbufs);
+        }
+        if (g_ctx.batch_count > 0) {
+            VkMemoryBarrier mb = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+            };
+            vkCmdPipelineBarrier(g_ctx.batch_cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &mb, 0, NULL, 0, NULL);
+        }
+        vkCmdBindPipeline(g_ctx.batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+        if (nbufs > 0) vkCmdBindDescriptorSets(g_ctx.batch_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &ds, 0, NULL);
+        if (push_size > 0 && push) vkCmdPushConstants(g_ctx.batch_cmd, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
+        vkCmdDispatch(g_ctx.batch_cmd, gx, gy, gz);
+        g_ctx.batch_count++;
+        return 0.0;
+    }
+
+    /* Synchronous GPU-timestamped dispatch (profiling / benchmarking / verification) */
+    vj_sync();
+    update_desc_set(p->ds, bufs, nbufs);
 
     vkResetCommandBuffer(g_ctx.cmd, 0);
     VkCommandBufferBeginInfo bi = {
@@ -385,17 +499,13 @@ double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     };
     vkBeginCommandBuffer(g_ctx.cmd, &bi);
-    if (measure_gpu_ts) {
-        vkCmdResetQueryPool(g_ctx.cmd, g_ctx.qpool, 0, 2);
-        vkCmdWriteTimestamp(g_ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_ctx.qpool, 0);
-    }
+    vkCmdResetQueryPool(g_ctx.cmd, g_ctx.qpool, 0, 2);
+    vkCmdWriteTimestamp(g_ctx.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_ctx.qpool, 0);
     vkCmdBindPipeline(g_ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
     if (nbufs > 0) vkCmdBindDescriptorSets(g_ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pl, 0, 1, &p->ds, 0, NULL);
     if (push_size > 0 && push) vkCmdPushConstants(g_ctx.cmd, p->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
     vkCmdDispatch(g_ctx.cmd, gx, gy, gz);
-    if (measure_gpu_ts) {
-        vkCmdWriteTimestamp(g_ctx.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ctx.qpool, 1);
-    }
+    vkCmdWriteTimestamp(g_ctx.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ctx.qpool, 1);
     vkEndCommandBuffer(g_ctx.cmd);
 
     VkSubmitInfo si = {
@@ -403,14 +513,12 @@ double vj_dispatch(void* pipe_ptr, void** bufs, uint32_t nbufs, const void* push
         .commandBufferCount = 1,
         .pCommandBuffers = &g_ctx.cmd
     };
-    vkQueueSubmit(g_ctx.queue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(g_ctx.queue);
+    if (vkQueueSubmit(g_ctx.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return -2.0;
+    if (vkQueueWaitIdle(g_ctx.queue) != VK_SUCCESS) return -2.0;
 
-    if (measure_gpu_ts) {
-        uint64_t ts[2] = {0, 0};
-        vkGetQueryPoolResults(g_ctx.dev, g_ctx.qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
-                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-        return ((double)(ts[1] - ts[0]) * (double)g_ctx.props.limits.timestampPeriod) / 1e3; // microseconds!
-    }
-    return 0.0;
+    uint64_t ts[2] = {0, 0};
+    if (vkGetQueryPoolResults(g_ctx.dev, g_ctx.qpool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) return -2.0;
+    double us = ((double)(ts[1] - ts[0]) * (double)g_ctx.props.limits.timestampPeriod) / 1e3; /* microseconds */
+    return us > 0.0 ? us : 0.05;
 }

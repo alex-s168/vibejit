@@ -1,6 +1,6 @@
 """
-Single SHA-256 cached Slang -> SPIR-V 1.6 compiler for vibejit.
-Automatically uses a writable cache directory when running from a read-only Nix store.
+SHA-256 cached Slang -> SPIR-V 1.6 compiler for vibejit.
+Automatically falls back to a writable `.vibejit/` workspace directory when loaded from a read-only Nix store.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,6 +22,14 @@ def writable_dir(env_var: str, repo_rel: str, cwd_rel: str) -> Path:
         p = Path(os.environ[env_var])
         p.mkdir(parents=True, exist_ok=True)
         return p
+    # Prefer cwd/.vibejit when running inside a user project (like toy-vit) so artifacts stay project-local!
+    if Path.cwd().resolve() != ROOT.resolve():
+        p = Path.cwd() / cwd_rel
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        except OSError:
+            pass
     candidate = ROOT / repo_rel
     try:
         candidate.mkdir(parents=True, exist_ok=True)
@@ -35,9 +43,9 @@ def writable_dir(env_var: str, repo_rel: str, cwd_rel: str) -> Path:
         return p
 
 
-SPV_CACHE_DIR = writable_dir("VIBEJIT_SPV_CACHE", "build/spv_cache", ".vibejit/spv_cache")
-RESULTS_DIR = writable_dir("VIBEJIT_RESULTS_DIR", "results", ".vibejit/results")
-STATE_DIR = writable_dir("VIBEJIT_STATE_DIR", "state", ".vibejit")
+SPV_CACHE_DIR = writable_dir("VIBEJIT_SPV_CACHE", ".vibejit/spv_cache", ".vibejit/spv_cache")
+RESULTS_DIR = writable_dir("VIBEJIT_RESULTS_DIR", ".vibejit/results", ".vibejit/results")
+STATE_DIR = writable_dir("VIBEJIT_STATE_DIR", ".vibejit", ".vibejit")
 
 
 def compile_slang_to_spv(
@@ -59,15 +67,12 @@ def compile_slang_to_spv(
     key = hashlib.sha256(f"{profile}:O{opt_level}:{entry}:{slang_src}".encode("utf-8")).hexdigest()[:24]
     cached_spv = SPV_CACHE_DIR / f"slang_{key}.spv"
     if cached_spv.exists():
-        spv_bytes = cached_spv.read_bytes()
         try:
-            spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
-            by_spv = SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang"
-            if not by_spv.exists():
-                by_spv.write_text(slang_src, encoding="utf-8")
+            spv_bytes = cached_spv.read_bytes()
+            if len(spv_bytes) >= 20:
+                return True, spv_bytes, "cache_hit", (time.perf_counter() - t0) * 1000.0
         except OSError:
             pass
-        return True, spv_bytes, "cache_hit", (time.perf_counter() - t0) * 1000.0
 
     with tempfile.TemporaryDirectory(prefix="vj_slang_") as td:
         tdir = Path(td)
@@ -91,16 +96,19 @@ def compile_slang_to_spv(
         spv_bytes = out_p.read_bytes()
 
     try:
-        cached_spv.write_bytes(spv_bytes)
+        tmp = SPV_CACHE_DIR / f".tmp_{os.getpid()}_{key}.spv"
+        tmp.write_bytes(spv_bytes)
+        tmp.replace(cached_spv)
         spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
-        (SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang").write_text(slang_src, encoding="utf-8")
+        by_spv = SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang"
+        if not by_spv.exists():
+            by_spv.write_text(slang_src, encoding="utf-8")
     except OSError:
         pass
     return True, spv_bytes, "ok", elapsed_ms
 
 
 def lookup_slang_for_spv(spv_bytes: bytes) -> str:
-    """Resolve Slang source from SPIR-V bytes across multiprocessing.Pool workers."""
     spv_hash = hashlib.sha256(spv_bytes).hexdigest()[:24]
     p = SPV_CACHE_DIR / f"by_spv_{spv_hash}.slang"
     if p.exists():
