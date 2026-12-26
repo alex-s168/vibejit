@@ -22,6 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .cache import _atomic_write_text, _locked_file
 from .compiler import ROOT, STATE_DIR
 from .hw import get_hardware_profile
 from .ir import FusionGraph, KernelLoopNest
@@ -48,12 +49,10 @@ def _api_key() -> str:
     raise RuntimeError("OPENROUTER_API_KEY not set")
 
 
-def load_budget() -> Dict[str, Any]:
-    if BUDGET_FILE.exists():
-        try:
-            return json.loads(BUDGET_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+_BUDGET_LOCK_PATH = BUDGET_FILE.parent / ".budget.lock"
+
+
+def _default_budget() -> Dict[str, Any]:
     return {
         "model": ALLOWED_MODEL,
         "budget_limit_usd": BUDGET_USD,
@@ -65,12 +64,38 @@ def load_budget() -> Dict[str, Any]:
     }
 
 
-def _save_budget(state: Dict[str, Any]) -> None:
+def load_budget() -> Dict[str, Any]:
     try:
-        BUDGET_FILE.parent.mkdir(parents=True, exist_ok=True)
-        BUDGET_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    except OSError:
+        with _locked_file(_BUDGET_LOCK_PATH, exclusive=False):
+            if BUDGET_FILE.exists():
+                return json.loads(BUDGET_FILE.read_text(encoding="utf-8"))
+    except Exception:
         pass
+    return _default_budget()
+
+
+def _record_budget_delta(cost: float, pt: int, ct: int, cached: int) -> Dict[str, Any]:
+    """Atomic locked read-modify-write of `budget.json` across concurrent processes."""
+    with _locked_file(_BUDGET_LOCK_PATH, exclusive=True):
+        state = _default_budget()
+        if BUDGET_FILE.exists():
+            try:
+                loaded = json.loads(BUDGET_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state.update(loaded)
+            except Exception:
+                pass
+        state["spent_usd"] = round(float(state.get("spent_usd", 0.0)) + cost, 8)
+        state["budget_limit_usd"] = BUDGET_USD
+        state["calls"] = int(state.get("calls", 0)) + 1
+        state["prompt_tokens"] = int(state.get("prompt_tokens", 0)) + pt
+        state["completion_tokens"] = int(state.get("completion_tokens", 0)) + ct
+        state["cached_tokens"] = int(state.get("cached_tokens", 0)) + cached
+        try:
+            _atomic_write_text(BUDGET_FILE, json.dumps(state, indent=2))
+        except OSError:
+            pass
+        return state
 
 
 def load_guides() -> str:
@@ -238,13 +263,7 @@ def call_agent(
         max(0, pt - cached) * PRICE_IN + cached * PRICE_CACHE + ct * PRICE_OUT
     )
 
-    budget["spent_usd"] = round(budget["spent_usd"] + cost, 8)
-    budget["budget_limit_usd"] = BUDGET_USD
-    budget["calls"] += 1
-    budget["prompt_tokens"] += pt
-    budget["completion_tokens"] += ct
-    budget["cached_tokens"] += cached
-    _save_budget(budget)
+    budget = _record_budget_delta(cost, pt, ct, cached)
 
     msg = raw["choices"][0]["message"]
     content = msg.get("content") or msg.get("reasoning") or ""
@@ -505,6 +524,7 @@ def propose_megakernel_fusion(
     mega_src: str,
     unfused_us: float,
     mega_us: float,
+    prev_feedback: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], str, int, Optional[Tuple[int, int, int]], str, Dict[str, Any]]:
     """
     Mode 3: LLM Cross-Stage Fusion INSIDE a Persistent Megakernel.
@@ -519,33 +539,64 @@ def propose_megakernel_fusion(
 
     internal_list = sorted(region.internal_buf_indices)
     out_list = sorted(set(region.output_buf_indices) - set(region.internal_buf_indices))
+    if not out_list:
+        out_list = sorted(region.output_buf_indices)
+
+    buf_summary = ", ".join(
+        f"mbuf_{i}:{dt}" + ("(DEAD_INTERNAL)" if i in region.internal_buf_indices else ("(LIVE_OUT)" if i in out_list else "(IN)"))
+        for i, dt in enumerate(region.unified_buf_dtypes)
+    )
+    stage_lines = []
+    s_idx = 0
+    for w_i, w in enumerate(region.waves):
+        for sk in w:
+            stage_lines.append(
+                f"  stage_{s_idx} (wave {w_i}): name={sk.name} gws={sk.gws} lws={sk.lws} est={sk.est_us:.1f}us"
+            )
+            s_idx += 1
+    stages_desc = "\n".join(stage_lines)
+    fb_section = ""
+    if prev_feedback:
+        fb_section = "\nPrevious attempt feedback (FIX THESE EXACT ISSUES!):\n" + "\n".join(
+            f"- {fb}" for fb in prev_feedback[-3:]
+        ) + "\n"
+
     sys_prompt = (
-        f"You are an expert GPU megakernel compiler engineer optimizing a multi-stage persistent Vulkan 1.3 "
-        f"megakernel on:\n  Live Device: {hw.summary_line()}\n\n"
-        "The input shader executes multiple sequential stages separated by `grid_barrier(...)` and "
-        "passes intermediate tensors through global `mbuf_*` storage buffers.\n"
-        "Your goal: **TRUE CROSS-STAGE FUSION** — keep dead region-internal intermediate buffers "
-        f"`mbuf_{internal_list}` in registers or `shared`/`groupshared` SLM (<= {hw.max_shared_bytes} B) "
-        "so you can ELIMINATE `grid_barrier` stalls and global VRAM round-trips!\n"
+        f"You are an expert GPU megakernel compiler engineer optimizing a multi-stage Vulkan 1.3 "
+        f"compute pipeline on:\n  Live Device: {hw.summary_line()}\n\n"
+        "The baseline shader runs multiple sequential stages separated by `grid_barrier(...)` on a tiny "
+        f"{hw.max_persistent_wgs}-workgroup persistent grid and round-trips dead intermediate tensors through VRAM.\n"
+        "Your goal: **TRUE BARRIER-FREE CROSS-STAGE FUSION** — keep dead region-internal intermediate buffers "
+        f"`{[f'mbuf_{i}' for i in internal_list]}` in registers or `shared`/`groupshared` SLM (<= {hw.max_shared_bytes} B) "
+        "so you ELIMINATE `grid_barrier(...)`, ELIMINATE `mega_sync`/`mega_pc`, and launch a FULL-OCCUPANCY "
+        "non-persistent grid `[gx, gy, gz]` (e.g. 1 workgroup per LayerNorm/GroupNorm/Softmax row/group, or 1 thread per element)!\n\n"
         "Respond with:\n"
         "1. ```json```: {\"hypothesis\": \"...\", \"subgroup_size\": " + sg_list + ", \"grid\": [gx, gy, gz]}\n"
-        "2. Complete optimized ```slang``` or ```glsl``` shader.\n"
-        "STRICT RULES:\n"
-        "- Keep ALL `[[vk::binding(0..N, 0)]]` / `layout(set=0, binding=0..N)` declarations in exact order "
-        "(even if an internal buffer becomes unused, keep its binding slot declared!).\n"
-        "- If you remove ALL `grid_barrier` calls, you may switch to a normal non-persistent grid `[gx, gy, gz]` "
-        "for full GPU occupancy!\n"
-        "- All live output buffers " + str([f"mbuf_{i}" for i in out_list]) + " MUST match within `atol=1e-3, rtol=1e-3`.\n"
+        "2. Complete optimized ```glsl``` (Vulkan 460) or ```slang``` shader.\n\n"
+        "STRICT RULES (MANDATORY):\n"
+        f"- Buffers 0..{len(region.unified_buf_dtypes) - 1}: {buf_summary}\n"
+        "- Declare ALL `0..N-1` storage buffers at their EXACT binding indices (even dead internal ones, e.g. unused declarations) "
+        "with matching element types (`float` / `int` / `uint`).\n"
+        "- **BEST PATH (RECOMMENDED)**: Remove ALL `grid_barrier`, `mega_sync`, and `mega_pc` completely! "
+        "Then do NOT declare `mega_sync` or push constants, and set `grid` to a full-occupancy 1D/2D/3D grid (`gx,gy,gz <= 65535`).\n"
+        f"- **IF you keep `grid_barrier`**: you MUST keep `mega_sync` at binding {len(region.unified_buf_dtypes)}, keep `mega_pc`, "
+        f"AND `gx * gy * gz <= {hw.max_persistent_wgs}` (or GPU WILL DEADLOCK!).\n"
+        "- You do NOT need to write dead internal buffers " + str([f"mbuf_{i}" for i in internal_list]) + " to VRAM — "
+        "only live outputs " + str([f"mbuf_{i}" for i in out_list]) + " are verified (`l2_rel <= 0.005, cos >= 0.99995`)!\n"
+        "- GLSL tips: `#version 460`, `layout(local_size_x=..., local_size_y=1, local_size_z=1) in;`, "
+        "`layout(set=0, binding=i, std430) buffer Buf_i { float d[]; } mbuf_i;`, NEVER name variables `out`/`in`/`sample`.\n"
         f"{tpl_section}"
     )
     user_msg = (
-        f"Megakernel `{region.region_id}` | kind={region.kind} | "
-        f"stages={sum(len(w) for w in region.waves)} | waves={len(region.waves)} | "
-        f"unfused={unfused_us:.1f}us -> current_mega={mega_us:.1f}us\n"
-        f"Dead internal intermediate buffers (SAFE to eliminate/keep in SLM/regs!): {[f'mbuf_{i}' for i in internal_list]}\n"
-        f"Live output buffers (MUST stay exact!): {[f'mbuf_{i}' for i in out_list]}\n\n"
-        f"Current megakernel Slang source:\n```slang\n{mega_src[:12000]}\n```\n"
-        "Fuse stages across barriers into SLM/registers and emit ```json``` + ```slang``` or ```glsl```!"
+        f"Megakernel `{region.region_id}` | stages={s_idx} | waves={len(region.waves)} | "
+        f"unfused={unfused_us:.1f}us (BEAT THIS!) | naive_persistent={mega_us:.1f}us\n"
+        f"Stages:\n{stages_desc}\n"
+        f"Dead internal buffers (SAFE to eliminate into regs/SLM!): {[f'mbuf_{i}' for i in internal_list]}\n"
+        f"Live output buffers (MUST match golden!): {[f'mbuf_{i}' for i in out_list]}\n"
+        f"{fb_section}\n"
+        f"Baseline multi-stage Slang source:\n```slang\n{mega_src[:24000]}\n```\n"
+        "Fuse these stages into ONE barrier-free high-occupancy kernel eliminating the dead VRAM buffers! "
+        "Return ```json``` + complete ```glsl``` or ```slang``` shader."
     )
     base_msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_msg}]
     text, meta = call_agent(

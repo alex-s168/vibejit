@@ -108,7 +108,8 @@ class SessionProfiler:
         if self.phase != self.PHASE_PROFILING:
             return False
 
-        if not force and len(self._step_unique) < 12 and self.total_gpu_us < 5000.0:
+        # Never prematurely finish profiling on tiny model-init / 0.1ms utility steps!
+        if not force and (self.total_gpu_us < 5000.0 or len(self._step_unique) < 1):
             return False
 
         self._profile_steps_done += 1
@@ -133,6 +134,7 @@ class SessionProfiler:
         cover_pct = 96.0
         min_share_pct = 0.25
         min_us = 40.0
+        min_total_us = 100.0
 
         ranked = sorted(self.profiles.values(), key=lambda p: p.total_us, reverse=True)
         tot = max(self.total_gpu_us, 1e-6)
@@ -143,7 +145,7 @@ class SessionProfiler:
             if len(selected) >= top_k:
                 break
             share = 100.0 * p.total_us / tot
-            if p.avg_us < min_us and len(selected) > 0:
+            if p.avg_us < min_us or p.total_us < min_total_us:
                 continue
             if share < min_share_pct and len(selected) > 0:
                 break
@@ -151,6 +153,13 @@ class SessionProfiler:
             cum_us += p.total_us
             if (100.0 * cum_us / tot) >= cover_pct:
                 break
+
+        if not selected:
+            # No kernel met the minimum runtime floor yet; keep profiling until a real compute step runs
+            self.profiles.clear()
+            self.total_dispatches = 0
+            self.total_gpu_us = 0.0
+            return False
 
         self.hot_order = [p.prog_key for p in selected]
         self.hot_set = set(self.hot_order)

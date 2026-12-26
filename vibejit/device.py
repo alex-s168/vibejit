@@ -48,6 +48,8 @@ _PRG_KEY_TO_PREOPT_AST: Dict[bytes, Any] = {}
 _PRG_KEY_TO_RENDERER: Dict[bytes, Any] = {}
 _LIVE_PROGRAMS_BY_KEY: Dict[str, List[Any]] = defaultdict(list)
 _MEGA_PLANS_BY_LINEAR: Dict[bytes, Dict[int, CompiledMegakernel]] = {}
+_MEGA_AGENT_BUDGET_USED = 0
+_MEGA_AGENT_MAX_REGIONS = 6
 _VIBEJIT_ACTIVE = False
 
 
@@ -605,6 +607,8 @@ def register_vibejit_device() -> bool:
             def _build_megakernel_plan(linear: Any, var_vals: Dict[str, int]) -> Dict[int, CompiledMegakernel]:
                 hw = get_hardware_profile()
                 lib = _get_lib()
+                agent_on = os.environ.get("VIBEJIT_AGENT", "0") == "1"
+                cache = VibeJitCache()
                 subkernels: List[Optional[SubKernelInfo]] = []
                 for idx, call in enumerate(linear.src):
                     ast = call.src[0] if call.src else None
@@ -631,21 +635,45 @@ def register_vibejit_device() -> bool:
                         subkernels.append(None)
                         continue
 
-                    # Prefer already-tuned Slang source if available, else Ops.SOURCE
+                    # Prefer already-tuned Slang source if available, else Ops.SOURCE.
+                    # Never swallow a GLSL / xmx_* coopmat winner into a scalar Slang megakernel!
+                    # For non-CoopMat agent-tuned GLSL kernels when agent=1, keep orig_src Slang as the
+                    # semantic spec so `mega-agent` can fuse multi-stage norm/softmax pipelines across barriers!
                     prog_key = ast.key.hex()[:16]
                     src_txt = ""
+                    orig_slang_txt = ""
+                    orig_gws = gws
+                    is_tuned_glsl = False
                     live_refs = _LIVE_PROGRAMS_BY_KEY.get(prog_key, [])
                     for ref in live_refs:
                         p = ref()
                         if p is not None and p.src:
                             src_txt = p.src
+                            orig_slang_txt = p.orig_src or ""
                             gws = p.override_gws_map.get(gws, gws)
                             break
                     if not src_txt:
+                        cached_best = cache.get_best_for_prog(prog_key, gws)
+                        if cached_best is not None and cached_best[1].get("best_src"):
+                            src_txt = str(cached_best[1]["best_src"])
+                            bg = cached_best[1].get("best_gws")
+                            if bg and len(bg) == 3:
+                                gws = (int(bg[0]), int(bg[1]), int(bg[2]))
+                    if not orig_slang_txt:
                         for s in ast.src:
                             if s.op is _Ops.SOURCE and s.arg:
-                                src_txt = str(s.arg)
+                                orig_slang_txt = str(s.arg)
                                 break
+                    if not src_txt:
+                        src_txt = orig_slang_txt
+
+                    if src_txt.lstrip().startswith("#version "):
+                        if "GL_KHR_cooperative_matrix" in src_txt or not agent_on or not orig_slang_txt:
+                            subkernels.append(None)
+                            continue
+                        src_txt = orig_slang_txt
+                        gws = orig_gws
+                        is_tuned_glsl = True
 
                     parsed = parse_slang_kernel(src_txt)
                     if parsed is None:
@@ -660,7 +688,25 @@ def register_vibejit_device() -> bool:
                     out_slots = tuple(g_to_local[o] for o in getattr(pinfo, "outs", (0,)) if o in g_to_local)
                     in_slots = tuple(g_to_local[i] for i in getattr(pinfo, "ins", ()) if i in g_to_local)
                     prof = GLOBAL_PROFILER.profiles.get(prog_key)
-                    est_us = prof.avg_us if prof else 0.0
+                    if prof is not None:
+                        est_us = prof.avg_us
+                    else:
+                        # Unprofiled kernel (e.g. eval_step): NEVER pretend it's 0us!
+                        n_wgs_est = max(1, gws[0] * gws[1] * gws[2])
+                        flops_est = 0.0
+                        mem_est = 0.0
+                        sink_u = ast.src[0] if ast.src else None
+                        est_obj = getattr(getattr(sink_u, "arg", None), "estimates", None) if sink_u is not None else None
+                        if est_obj is not None:
+                            try:
+                                flops_est = float(_sym_infer(est_obj.ops, {}))
+                                mem_est = float(_sym_infer(est_obj.mem, {}))
+                            except Exception:
+                                pass
+                        if n_wgs_est > 256 or flops_est > 5e6 or mem_est > 4e6:
+                            est_us = 9999.0
+                        else:
+                            est_us = 50.0
 
                     subkernels.append(SubKernelInfo(
                         call_idx=idx,
@@ -678,14 +724,16 @@ def register_vibejit_device() -> bool:
                         shared_decls=shared_decls,
                         body=body,
                         est_us=est_us,
+                        is_tuned_glsl=is_tuned_glsl,
                     ))
 
                 regions = partition_into_megakernels(
                     subkernels,
                     allow_persistent=True,
-                    max_persistent_stage_us=100.0,
+                    max_persistent_stage_us=150.0,
+                    max_persistent_wgs_per_stage=256,
+                    agent_fusion_mode=agent_on,
                 )
-                cache = VibeJitCache()
                 plan: Dict[int, CompiledMegakernel] = {}
                 n_cached_active = 0
                 n_cached_skip = 0
@@ -699,29 +747,42 @@ def register_vibejit_device() -> bool:
                     cached_mk = cache.get_megakernel(msig)
                     if cached_mk is not None:
                         cmeta, cspv = cached_mk
-                        if not cmeta.get("active"):
-                            n_cached_skip += 1
-                            continue
-                        if cspv is not None:
-                            dg = cmeta.get("dispatch_gws") or [1, 1, 1]
-                            mk = CompiledMegakernel(
-                                region=reg,
-                                lib=lib,
-                                slang_src="",
-                                spv_bytes=cspv,
-                                dispatch_gws=(int(dg[0]), int(dg[1]), int(dg[2])),
-                                uses_sync_buf=bool(cmeta.get("uses_sync_buf", False)),
-                                subgroup_size=int(cmeta.get("subgroup_size", hw.default_subgroup_size)),
-                            )
-                            mk.verified = True
-                            mk.active = True
-                            mk.unfused_us = float(cmeta.get("unfused_us", 0.0))
-                            mk.mega_us = float(cmeta.get("mega_us", 0.0))
-                            mk.max_abs_err = float(cmeta.get("max_abs_err", 0.0))
-                            mk.cache_sig = msig
-                            plan[reg.start_idx] = mk
-                            n_cached_active += 1
-                            continue
+                        # If VIBEJIT_AGENT=1 and a previously skipped persistent region with dead internal
+                        # buffers has never tried agent cross-stage fusion yet, let it try ONCE!
+                        retry_with_agent = (
+                            agent_on
+                            and reg.kind == "persistent"
+                            and bool(reg.internal_buf_indices)
+                            and not cmeta.get("active")
+                            and not cmeta.get("agent_tried", False)
+                        )
+                        if not retry_with_agent:
+                            if not cmeta.get("active"):
+                                n_cached_skip += 1
+                                continue
+                            if cspv is not None:
+                                dg = cmeta.get("dispatch_gws") or [1, 1, 1]
+                                mk = CompiledMegakernel(
+                                    region=reg,
+                                    lib=lib,
+                                    slang_src="",
+                                    spv_bytes=cspv,
+                                    dispatch_gws=(int(dg[0]), int(dg[1]), int(dg[2])),
+                                    uses_sync_buf=bool(cmeta.get("uses_sync_buf", False)),
+                                    subgroup_size=int(cmeta.get("subgroup_size", hw.default_subgroup_size)),
+                                )
+                                mk.verified = True
+                                mk.active = True
+                                mk.unfused_us = float(cmeta.get("unfused_us", 0.0))
+                                mk.mega_us = float(cmeta.get("mega_us", 0.0))
+                                mk.max_abs_err = float(cmeta.get("max_abs_err", 0.0))
+                                mk.agent_tried = bool(cmeta.get("agent_tried", False))
+                                mk.agent_fused = bool(cmeta.get("agent_fused", False))
+                                mk.winner_label = str(cmeta.get("winner", "deterministic"))
+                                mk.cache_sig = msig
+                                plan[reg.start_idx] = mk
+                                n_cached_active += 1
+                                continue
 
                     msrc, mgws, uses_sync = emit_megakernel_slang(reg, persistent_wgs=hw.max_persistent_wgs)
                     ok, spv, _err, _cms = compile_slang_to_spv(msrc)
@@ -808,7 +869,11 @@ def register_vibejit_device() -> bool:
                                             tot_us += float(et) * 1e6
                                 return tot_us
 
-                            mk.verify_and_benchmark(resolved_ptrs, _run_unfused_slice, _BUF_SIZES)
+                            global _MEGA_AGENT_BUDGET_USED
+                            allow_mk_agent = _MEGA_AGENT_BUDGET_USED < _MEGA_AGENT_MAX_REGIONS
+                            mk.verify_and_benchmark(resolved_ptrs, _run_unfused_slice, _BUF_SIZES, allow_agent=allow_mk_agent)
+                            if mk.agent_tried:
+                                _MEGA_AGENT_BUDGET_USED += 1
                             if mk.cache_sig:
                                 VibeJitCache().put_megakernel(
                                     mk.cache_sig,
@@ -823,6 +888,9 @@ def register_vibejit_device() -> bool:
                                         "dispatch_gws": list(mk.dispatch_gws),
                                         "uses_sync_buf": bool(mk.uses_sync_buf),
                                         "subgroup_size": int(mk.subgroup_size),
+                                        "agent_tried": bool(mk.agent_tried),
+                                        "agent_fused": bool(mk.agent_fused),
+                                        "winner": mk.winner_label,
                                     },
                                     spv_bytes=mk.spv if mk.active else None,
                                 )

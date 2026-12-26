@@ -55,6 +55,7 @@ class SubKernelInfo:
     shared_decls: List[str]
     body: str
     est_us: float = 0.0
+    is_tuned_glsl: bool = False
 
     @property
     def num_wgs(self) -> int:
@@ -216,13 +217,19 @@ def _try_build_region(
 def partition_into_megakernels(
     subkernels: List[Optional[SubKernelInfo]],
     allow_persistent: bool = True,
-    max_persistent_stage_us: float = 8000.0,
+    max_persistent_stage_us: float = 150.0,
+    max_persistent_wgs_per_stage: int = 256,
+    agent_fusion_mode: bool = False,
 ) -> List[MegaRegion]:
     """
-    Partition a linear sequence of `SubKernelInfo` (with `None` for non-fusable barriers like COPY)
+    Partition a linear sequence of `SubKernelInfo` (with `None` for non-fusable barriers like COPY or xmx GLSL)
     into non-overlapping `MegaRegion`s:
       1. Greedy Horizontal Wave Megakernels (mutually independent kernels -> 1 dispatch, 0 barriers!)
-      2. Greedy Sequential Persistent Megakernels (dependent chains -> 1 persistent dispatch + grid_barrier!)
+      2. Greedy Sequential Persistent Megakernels:
+         - Deterministic mode: lightweight launch-bound chains (`est_us <= 150us`, `num_wgs <= 256`)
+         - Agent fusion mode (`VIBEJIT_AGENT=1`): ALSO carves compact 2..5-stage dependent pipelines
+           (e.g. GroupNorm, LayerNorm, Softmax, epilogues) with dead internal buffers (`<= 4000us/stage`,
+           total Slang <= 20 KB) so the Reasoning Agent can fuse them into barrier-free single-pass kernels!
     """
     hw = get_hardware_profile()
     n = len(subkernels)
@@ -239,6 +246,10 @@ def partition_into_megakernels(
                     s.add(sk.buf_uops[slot])
         suffix_reads[i] = s
 
+    eff_stage_us = 4000.0 if agent_fusion_mode else max_persistent_stage_us
+    eff_stage_wgs = 4096 if agent_fusion_mode else max_persistent_wgs_per_stage
+    eff_max_chain = 5 if agent_fusion_mode else 6
+
     i = 0
     while i < n:
         sk0 = subkernels[i]
@@ -247,14 +258,16 @@ def partition_into_megakernels(
             continue
 
         # 1. Try maximal Horizontal Wave starting at i (all kernels mutually independent!)
-        horiz: List[SubKernelInfo] = [sk0]
+        # Never regress an agent-tuned GLSL kernel back to untuned Slang in a horizontal wave!
+        horiz: List[SubKernelInfo] = [] if sk0.is_tuned_glsl else [sk0]
         j = i + 1
-        while j < n and subkernels[j] is not None:
+        while horiz and j < n and subkernels[j] is not None:
             cand = subkernels[j]
             assert cand is not None
+            if cand.is_tuned_glsl:
+                break
             if any(_has_hazard(prev, cand) for prev in horiz):
                 break
-            # Check buffer/barrier compatibility incrementally
             test_reg = _try_build_region(
                 horiz + [cand], "horizontal", [horiz + [cand]],
                 suffix_reads[j + 1], hw.max_shared_bytes, hw.max_wg_invocations,
@@ -274,18 +287,19 @@ def partition_into_megakernels(
                 i = j
                 continue
 
-        # 2. Try Sequential Persistent Megakernel starting at i (dependent chain of lightweight/medium kernels!)
-        if allow_persistent and (sk0.est_us <= max_persistent_stage_us):
+        # 2. Try Sequential Persistent Megakernel starting at i
+        if allow_persistent and (sk0.est_us <= eff_stage_us) and (sk0.num_wgs <= eff_stage_wgs):
             chain: List[SubKernelInfo] = [sk0]
             waves: List[List[SubKernelInfo]] = [[sk0]]
             j = i + 1
-            max_chain = 12
-            while j < n and subkernels[j] is not None and len(chain) < max_chain:
+            src_len = len(sk0.body)
+            while j < n and subkernels[j] is not None and len(chain) < eff_max_chain:
                 cand = subkernels[j]
                 assert cand is not None
-                if cand.est_us > max_persistent_stage_us:
+                if cand.est_us > eff_stage_us or cand.num_wgs > eff_stage_wgs:
                     break
-                # Add to current wave if independent of current wave, else start a new wave (new grid_barrier)
+                if src_len + len(cand.body) > 18000:
+                    break
                 if not any(_has_hazard(prev, cand) for prev in waves[-1]):
                     cand_waves = waves[:-1] + [waves[-1] + [cand]]
                 else:
@@ -298,6 +312,7 @@ def partition_into_megakernels(
                     break
                 chain.append(cand)
                 waves = cand_waves
+                src_len += len(cand.body)
                 j += 1
 
             if len(chain) >= 2 and len(waves) >= 2:
@@ -306,9 +321,17 @@ def partition_into_megakernels(
                     suffix_reads[j], hw.max_shared_bytes, hw.max_wg_invocations,
                 )
                 if reg is not None:
-                    regions.append(reg)
-                    i = j
-                    continue
+                    # Heavy persistent regions (> max_persistent_stage_us or > max_persistent_wgs_per_stage)
+                    # or regions containing agent-tuned GLSL stages are ONLY worthwhile when they have
+                    # dead internal buffers for cross-stage agent fusion!
+                    is_light = all(
+                        (not sk.is_tuned_glsl) and sk.est_us <= max_persistent_stage_us and sk.num_wgs <= max_persistent_wgs_per_stage
+                        for sk in chain
+                    )
+                    if is_light or (agent_fusion_mode and bool(reg.internal_buf_indices)):
+                        regions.append(reg)
+                        i = j
+                        continue
 
         i += 1
 
@@ -550,6 +573,8 @@ class CompiledMegakernel:
         self.mega_us = 0.0
         self.max_abs_err = 0.0
         self.winner_label = "deterministic"
+        self.agent_tried = False
+        self.agent_fused = False
         self.cache_sig: str = ""
 
         if self.uses_sync_buf:
@@ -588,7 +613,15 @@ class CompiledMegakernel:
             )
         )
 
-    def swap_spv(self, new_spv: bytes, new_src: str, new_sg: int, new_gws: Tuple[int, int, int], label: str) -> None:
+    def swap_spv(
+        self,
+        new_spv: bytes,
+        new_src: str,
+        new_sg: int,
+        new_gws: Tuple[int, int, int],
+        label: str,
+        uses_sync: Optional[bool] = None,
+    ) -> None:
         if self.pipe is not None:
             self.lib.vj_pipe_destroy(self.pipe)
             self.pipe = None
@@ -597,12 +630,21 @@ class CompiledMegakernel:
         self.subgroup_size = new_sg
         self.dispatch_gws = new_gws
         self.winner_label = label
+        if uses_sync is not None:
+            self.uses_sync_buf = bool(uses_sync)
+            self.push_size = 4 if self.uses_sync_buf else 0
+            self.nbufs = len(self.region.unified_buf_uops) + (1 if self.uses_sync_buf else 0)
+            if self.uses_sync_buf and self.sync_ptr is None:
+                self.sync_ptr = int(self.lib.vj_alloc(16))
+                zeros = (ctypes.c_uint32 * 4)(0, 0, 0, 0)
+                self.lib.vj_copyin(ctypes.c_void_p(self.sync_ptr), zeros, 16, 0)
 
     def verify_and_benchmark(
         self,
         unified_rawbufs: List[int],
         run_unfused_fn: Any,
         buf_sizes: Dict[int, int],
+        allow_agent: bool = True,
     ) -> bool:
         """
         Verify megakernel numerically against running the unfused region on real live GPU buffers,
@@ -611,10 +653,15 @@ class CompiledMegakernel:
         """
         hw = get_hardware_profile()
         dtype_map = {i: dt for i, dt in enumerate(self.region.unified_buf_dtypes)}
+        # CRITICAL: Verify ONLY live outputs (exclude dead region-internal buffers!) so cross-stage
+        # fusion that keeps intermediate tensors in registers/SLM is never rejected for skipping dead VRAM writes!
+        live_out_slots = sorted(set(self.region.output_buf_indices) - set(self.region.internal_buf_indices))
+        if not live_out_slots:
+            live_out_slots = list(self.region.output_buf_indices)
         verifier = BufferVerifier(
             lib=self.lib,
             rawbufs=unified_rawbufs,
-            out_slots=self.region.output_buf_indices,
+            out_slots=live_out_slots,
             buf_dtypes=dtype_map,
             buf_sizes=buf_sizes,
         )
@@ -634,12 +681,14 @@ class CompiledMegakernel:
         best_spv = self.spv
         best_src = self.src
         best_gws = self.dispatch_gws
+        best_uses_sync = self.uses_sync_buf
+        best_label = "deterministic"
 
         try:
             for sg in hw.subgroup_candidates:
                 if verifier.active:
                     verifier.restore_initial()
-                self.swap_spv(self.spv, self.src, sg, self.dispatch_gws, f"mega-sg{sg}")
+                self.swap_spv(self.spv, self.src, sg, self.dispatch_gws, f"mega-sg{sg}", uses_sync=self.uses_sync_buf)
                 t0 = self.dispatch(unified_rawbufs, measure=1)
                 ok = t0 > 0
                 vr = verifier.verify_current() if (ok and verifier.active) else None
@@ -668,53 +717,123 @@ class CompiledMegakernel:
                     "glsl": self.src,
                 })
                 if ok and ver and med_us < best_us:
-                    best_us, best_sg, best_err, best_spv, best_src, best_gws = (
-                        med_us, sg, merr, self.spv, self.src, self.dispatch_gws
+                    best_us, best_sg, best_err, best_spv, best_src, best_gws, best_uses_sync, best_label = (
+                        med_us, sg, merr, self.spv, self.src, self.dispatch_gws, self.uses_sync_buf, f"mega-sg{sg}"
                     )
 
-            # 2. Optional LLM cross-stage fusion inside persistent megakernels (when VIBEJIT_AGENT=1!)
+            # 2. LLM Cross-Stage Fusion inside compact persistent megakernels (when VIBEJIT_AGENT=1!)
+            n_stages = sum(len(w) for w in self.region.waves)
+            tui_on = os.environ.get("VIBEJIT_TUI", "1") != "0"
             if (
-                os.environ.get("VIBEJIT_AGENT", "0") == "1"
+                allow_agent
+                and os.environ.get("VIBEJIT_AGENT", "0") == "1"
                 and self.region.kind == "persistent"
                 and self.region.internal_buf_indices
+                and 2 <= n_stages <= 6
+                and unfused_us >= 150.0
                 and best_us < float("inf")
-                and best_us >= 500.0
             ):
+                self.agent_tried = True
                 try:
-                    from .agent import propose_megakernel_fusion
-                    cand_src, cand_lang, cand_sg, cand_grid, hyp, _meta = propose_megakernel_fusion(
-                        region=self.region,
-                        mega_src=best_src,
-                        unfused_us=unfused_us,
-                        mega_us=best_us,
-                    )
-                    if cand_src:
+                    from .agent import propose_megakernel_fusion, repair_shader_compile_error
+                    prev_fb: List[str] = []
+                    for r_idx in range(1, 3):
+                        cand_src, cand_lang, cand_sg, cand_grid, hyp, ameta = propose_megakernel_fusion(
+                            region=self.region,
+                            mega_src=best_src if best_label == "mega-agent" else self.src,
+                            unfused_us=unfused_us,
+                            mega_us=best_us,
+                            prev_feedback=prev_fb,
+                        )
+                        if not cand_src:
+                            prev_fb.append(f"Round {r_idx}: failed to parse shader block from response.")
+                            if tui_on:
+                                sys.stderr.write(f"[VIBEJIT] mega-agent {self.region.region_id} r{r_idx}/2 | parse-fail\n")
+                                sys.stderr.flush()
+                            continue
+
                         ok_c, cand_spv, err_c, _cms = compile_shader_to_spv(cand_src, lang=cand_lang)
-                        if ok_c:
-                            eff_gws = cand_grid if cand_grid is not None else best_gws
-                            if verifier.active:
-                                verifier.restore_initial()
-                            self.swap_spv(cand_spv, cand_src, cand_sg, eff_gws, "mega-agent")
-                            ta = self.dispatch(unified_rawbufs, measure=1)
-                            ok_a = ta > 0
-                            vr_a = verifier.verify_current() if (ok_a and verifier.active) else None
-                            ver_a = (vr_a.verified if vr_a else ok_a)
-                            merr_a = vr_a.max_abs_err if vr_a else 0.0
-                            runs_log.append({
-                                "ok": ok_a, "verified": ver_a,
-                                "median_us": round(ta, 3) if ok_a else None,
-                                "num_wgs": eff_gws[0], "wg_size": self.region.wg_x,
-                                "subgroup_size": cand_sg, "max_abs_err": merr_a,
-                                "error": vr_a.error if vr_a else "",
-                                "hypothesis": hyp, "glsl": cand_src,
-                            })
-                            if ok_a and ver_a and ta < best_us:
-                                best_us, best_sg, best_err, best_spv, best_src, best_gws = (
-                                    ta, cand_sg, merr_a, cand_spv, cand_src, eff_gws
+                        if not ok_c:
+                            # Fast 3s non-reasoning syntax repair before giving up on this round!
+                            repaired, _rmeta = repair_shader_compile_error(cand_src, cand_lang, err_c)
+                            if repaired:
+                                ok_r, spv_r, err_r, _ = compile_shader_to_spv(repaired, lang=cand_lang)
+                                if ok_r:
+                                    cand_src, ok_c, cand_spv, err_c = repaired, True, spv_r, ""
+                                else:
+                                    err_c = err_r
+                        if not ok_c:
+                            prev_fb.append(f"Round {r_idx} compile error ({cand_lang}): {err_c[:300]}")
+                            if tui_on:
+                                sys.stderr.write(f"[VIBEJIT] mega-agent {self.region.region_id} r{r_idx}/2 | compile-fail: {err_c.splitlines()[0][:90]}\n")
+                                sys.stderr.flush()
+                            continue
+
+                        cand_uses_sync = ("grid_barrier" in cand_src) or ("mega_sync" in cand_src)
+                        eff_gws = cand_grid if cand_grid is not None else best_gws
+                        # Anti-deadlock guard: persistent grid_barrier MUST NOT exceed safe resident WGs!
+                        if cand_uses_sync and (eff_gws[0] * eff_gws[1] * eff_gws[2] > hw.max_persistent_wgs):
+                            prev_fb.append(
+                                f"Round {r_idx} deadlock risk: used grid_barrier with grid={eff_gws} > max_persistent_wgs={hw.max_persistent_wgs}. "
+                                "Remove grid_barrier completely for full-occupancy grids!"
+                            )
+                            if tui_on:
+                                sys.stderr.write(f"[VIBEJIT] mega-agent {self.region.region_id} r{r_idx}/2 | rejected deadlock grid={eff_gws}\n")
+                                sys.stderr.flush()
+                            continue
+
+                        if verifier.active:
+                            verifier.restore_initial()
+                        self.swap_spv(cand_spv, cand_src, cand_sg, eff_gws, "mega-agent", uses_sync=cand_uses_sync)
+                        ta = self.dispatch(unified_rawbufs, measure=1)
+                        ok_a = ta > 0
+                        vr_a = verifier.verify_current() if (ok_a and verifier.active) else None
+                        ver_a = (vr_a.verified if vr_a else ok_a)
+                        merr_a = vr_a.max_abs_err if vr_a else 0.0
+                        emsg_a = vr_a.error if vr_a else ("" if ok_a else "vk_dispatch failed")
+                        med_a = ta
+                        if ok_a and ver_a:
+                            s_a = [ta]
+                            for _ in range(2):
+                                if verifier.active:
+                                    verifier.restore_initial()
+                                ti = self.dispatch(unified_rawbufs, measure=1)
+                                if ti > 0:
+                                    s_a.append(ti)
+                            med_a = float(statistics.median(s_a))
+                        runs_log.append({
+                            "ok": ok_a, "verified": ver_a,
+                            "median_us": round(med_a, 3) if ok_a else None,
+                            "num_wgs": eff_gws[0], "wg_size": self.region.wg_x,
+                            "subgroup_size": cand_sg, "max_abs_err": merr_a,
+                            "error": emsg_a, "hypothesis": hyp, "glsl": cand_src,
+                        })
+                        if ok_a and ver_a:
+                            sp_a = unfused_us / max(med_a, 1e-6)
+                            if tui_on:
+                                cos_s = f"{vr_a.cosine:.6f}" if vr_a else "1.000000"
+                                sys.stderr.write(
+                                    f"[VIBEJIT] mega-agent {self.region.region_id} r{r_idx}/2 | PASS "
+                                    f"{unfused_us:.1f}us -> {med_a:.1f}us ({sp_a:.2f}x, cos={cos_s}, sync={int(cand_uses_sync)}, grid={eff_gws})\n"
                                 )
-                                self.winner_label = "mega-agent"
-                except Exception:
-                    pass
+                                sys.stderr.flush()
+                            if med_a < best_us:
+                                best_us, best_sg, best_err, best_spv, best_src, best_gws, best_uses_sync, best_label = (
+                                    med_a, cand_sg, merr_a, cand_spv, cand_src, eff_gws, cand_uses_sync, "mega-agent"
+                                )
+                                self.agent_fused = True
+                            prev_fb.append(f"Round {r_idx} VERIFIED {med_a:.1f}us vs unfused {unfused_us:.1f}us ({sp_a:.2f}x). Push faster if possible!")
+                            if med_a <= unfused_us * 0.55:
+                                break  # Already >= 1.8x faster than unfused!
+                        else:
+                            prev_fb.append(f"Round {r_idx} VERIFY-FAIL: {emsg_a[:260]}")
+                            if tui_on:
+                                sys.stderr.write(f"[VIBEJIT] mega-agent {self.region.region_id} r{r_idx}/2 | VERIFY-FAIL: {emsg_a[:90]}\n")
+                                sys.stderr.flush()
+                except Exception as exc:
+                    if tui_on:
+                        sys.stderr.write(f"[VIBEJIT] mega-agent {self.region.region_id} | error: {exc}\n")
+                        sys.stderr.flush()
         finally:
             if verifier.active:
                 verifier.restore_golden()
@@ -724,15 +843,16 @@ class CompiledMegakernel:
         self.max_abs_err = best_err if self.verified else float("inf")
         self.active = self.verified and (self.mega_us <= unfused_us * 1.02)
         if self.verified:
-            self.swap_spv(best_spv, best_src, best_sg, best_gws, self.winner_label)
+            self.swap_spv(best_spv, best_src, best_sg, best_gws, best_label, uses_sync=best_uses_sync)
 
         self._export_viewer_json(runs_log)
         if os.environ.get("VIBEJIT_TUI", "1") != "0":
             sp = unfused_us / max(self.mega_us, 1e-6)
             status = "ACTIVE" if self.active else ("SLOW-SKIP" if self.verified else "VERIFY-FAIL")
+            tag = f"+{self.winner_label}" if self.agent_fused else ""
             n_stages = sum(len(w) for w in self.region.waves)
             sys.stderr.write(
-                f"[VIBEJIT] megakernel {self.region.region_id:18s} ({self.region.kind:10s}, {n_stages:2d} stages -> 1) "
+                f"[VIBEJIT] megakernel {self.region.region_id:18s} ({self.region.kind:10s}{tag}, {n_stages:2d} stages -> 1) "
                 f"{status:10s} | {unfused_us:7.1f}us -> {self.mega_us:7.1f}us ({sp:4.2f}x, err={self.max_abs_err:.1e})\n"
             )
             sys.stderr.flush()

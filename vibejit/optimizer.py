@@ -265,6 +265,11 @@ def optimize_hot_kernel(
     else:
         t_golden = dispatch_fn(base_spv, 32, gws)
 
+    # Never burn LLM budget/latency on tiny kernels (< 0.5ms total step GPU time)
+    if allow_agent_here and (t_golden * max(1, calls)) < 500.0:
+        allow_agent_here = False
+        planned_agent = 0
+
     # Scale timing repeats so heavy conv kernels tune fast
     bench_reps = 1 if (t_golden > 20000.0) else (2 if t_golden > 3000.0 else 3)
     in_set = set(ins)

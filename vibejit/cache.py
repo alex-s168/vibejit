@@ -5,14 +5,65 @@ Persistent SHA-256 content-addressed cache for vibejit:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # type: ignore[assignment]
 
 from .compiler import STATE_DIR
+
+_THREAD_LOCK = threading.RLock()
+
+
+@contextmanager
+def _locked_file(lock_path: Path, exclusive: bool = True) -> Iterator[None]:
+    """Cross-thread + cross-process advisory file lock (`fcntl.flock` on POSIX)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _THREAD_LOCK:
+        fd = None
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH)
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    if _fcntl is not None:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _default_cache_dir() -> Path:
@@ -86,25 +137,57 @@ class VibeJitCache:
         self.mega_dir = self.cache_dir / "megakernels"
         self.mega_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.cache_dir / "index.json"
+        self.lock_path = self.cache_dir / ".cache.lock"
         self._mem: Dict[str, Dict[str, Any]] = {}
+        self._index_mtime_ns: int = -1
         self._load_index()
 
-    def _load_index(self) -> None:
+    def _read_disk_index_unlocked(self) -> Dict[str, Dict[str, Any]]:
         if self.index_path.exists():
             try:
-                self._mem = json.loads(self.index_path.read_text(encoding="utf-8"))
+                data = json.loads(self.index_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
             except Exception:
-                self._mem = {}
+                pass
+        return {}
+
+    def _load_index(self) -> None:
+        try:
+            with _locked_file(self.lock_path, exclusive=False):
+                self._mem = self._read_disk_index_unlocked()
+                try:
+                    self._index_mtime_ns = self.index_path.stat().st_mtime_ns
+                except OSError:
+                    self._index_mtime_ns = -1
+        except OSError:
+            self._mem = {}
+
+    def _maybe_reload_index(self) -> None:
+        """Pick up entries written concurrently by other processes when index.json changes."""
+        try:
+            mtime = self.index_path.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime != self._index_mtime_ns:
+            self._load_index()
 
     def _save_index(self) -> None:
         try:
-            tmp = self.cache_dir / f".index_{os.getpid()}.json"
-            tmp.write_text(json.dumps(self._mem, indent=2), encoding="utf-8")
-            tmp.replace(self.index_path)
+            with _locked_file(self.lock_path, exclusive=True):
+                merged = self._read_disk_index_unlocked()
+                merged.update(self._mem)
+                _atomic_write_text(self.index_path, json.dumps(merged, indent=2))
+                self._mem = merged
+                try:
+                    self._index_mtime_ns = self.index_path.stat().st_mtime_ns
+                except OSError:
+                    pass
         except OSError:
             pass
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
+        self._maybe_reload_index()
         if key in self._mem:
             return self._mem[key]
         p = self.cache_dir / f"{key}.json"
@@ -121,6 +204,7 @@ class VibeJitCache:
         """Return `(cache_key, entry)` for the FASTEST verified cached variant of `(prog_key, orig_gws)`."""
         if not prog_key:
             return None
+        self._maybe_reload_index()
         target_gws = list(orig_gws) if orig_gws is not None else None
         best_pair: Optional[Tuple[str, Dict[str, Any]]] = None
         best_us = float("inf")
@@ -144,18 +228,22 @@ class VibeJitCache:
         entry = dict(entry)
         entry["cache_schema_v"] = CACHE_SCHEMA_VERSION
         entry["updated_at"] = time.time()
-        self._mem[key] = entry
         try:
+            # Write .spv before .json and index.json so concurrent readers never see a dangling entry
             if spv_bytes is not None:
-                tmp_spv = self.cache_dir / f".{key}_{os.getpid()}.spv"
-                tmp_spv.write_bytes(spv_bytes)
-                tmp_spv.replace(self.cache_dir / f"{key}.spv")
-            tmp_j = self.cache_dir / f".{key}_{os.getpid()}.json"
-            tmp_j.write_text(json.dumps(entry, indent=2), encoding="utf-8")
-            tmp_j.replace(self.cache_dir / f"{key}.json")
-            self._save_index()
+                _atomic_write_bytes(self.cache_dir / f"{key}.spv", spv_bytes)
+            _atomic_write_text(self.cache_dir / f"{key}.json", json.dumps(entry, indent=2))
+            with _locked_file(self.lock_path, exclusive=True):
+                merged = self._read_disk_index_unlocked()
+                merged[key] = entry
+                _atomic_write_text(self.index_path, json.dumps(merged, indent=2))
+                self._mem = merged
+                try:
+                    self._index_mtime_ns = self.index_path.stat().st_mtime_ns
+                except OSError:
+                    pass
         except OSError:
-            pass
+            self._mem[key] = entry
 
     def load_spv(self, key: str) -> Optional[bytes]:
         p = self.cache_dir / f"{key}.spv"
@@ -177,8 +265,7 @@ class VibeJitCache:
 
     def put_fusion_plan(self, graph_hash: str, plan: Dict[str, Any]) -> None:
         try:
-            p = self.fusion_dir / f"{graph_hash}.json"
-            p.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+            _atomic_write_text(self.fusion_dir / f"{graph_hash}.json", json.dumps(plan, indent=2))
         except OSError:
             pass
 
@@ -205,17 +292,15 @@ class VibeJitCache:
         meta = dict(meta)
         meta["updated_at"] = time.time()
         try:
-            if spv_bytes is not None and meta.get("active"):
-                tmp_spv = self.mega_dir / f".{sig}_{os.getpid()}.spv"
-                tmp_spv.write_bytes(spv_bytes)
-                tmp_spv.replace(self.mega_dir / f"{sig}.spv")
-            tmp_j = self.mega_dir / f".{sig}_{os.getpid()}.json"
-            tmp_j.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-            tmp_j.replace(self.mega_dir / f"{sig}.json")
+            with _locked_file(self.lock_path, exclusive=True):
+                if spv_bytes is not None and meta.get("active"):
+                    _atomic_write_bytes(self.mega_dir / f"{sig}.spv", spv_bytes)
+                _atomic_write_text(self.mega_dir / f"{sig}.json", json.dumps(meta, indent=2))
         except OSError:
             pass
 
     def stats(self) -> Dict[str, Any]:
+        self._maybe_reload_index()
         hits = len(self._mem)
         improved = sum(1 for v in self._mem.values() if v.get("speedup", 1.0) > 1.02)
         megas = len(list(self.mega_dir.glob("*.json"))) if self.mega_dir.exists() else 0
