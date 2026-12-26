@@ -79,7 +79,7 @@ def _default_cache_dir() -> Path:
 DEFAULT_CACHE_DIR = _default_cache_dir()
 
 
-CACHE_SCHEMA_VERSION = 2  # v2: scale-aware L2/cosine verifier + dynamic-scaled coopmat
+CACHE_SCHEMA_VERSION = 3  # v3: scale-aware L2/cosine verifier + dynamic-scaled coopmat + mixed batch-range splitting
 
 
 def kernel_fingerprint(

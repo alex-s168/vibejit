@@ -348,6 +348,109 @@ def _decouple_guarded_batch_ranges(
     return a_expr, b_expr, {}
 
 
+def _split_mixed_batch_ranges(
+    a_expr: Any,
+    b_expr: Any,
+    out_idx: Any,
+    out_val: Any,
+    red_uop: Any,
+    batch_ranges: Sequence[Any],
+    all_nodes: Sequence[Any],
+) -> Tuple[Any, Any, Any, Any]:
+    """
+    Split a combined batch range `br` of size `S = S_hi * S_lo` when a reshaped output
+    (e.g. `Conv2d -> GroupNorm` merging `(C/G, H, W)` into one range `S = 36300`) mixes an
+    A-only sub-axis (`r % d` or `r // d`) with a B-only sub-axis (the complementary half).
+
+    Rewrites `br -> r_hi * d + r_lo` and simplifies `a_expr`, `b_expr`; commits the split
+    whenever `a_expr` depends strictly on one half and `b_expr` strictly on the other!
+    """
+    from tinygrad.uop.ops import Ops, UOp
+
+    if not batch_ranges:
+        return a_expr, b_expr, out_idx, out_val
+
+    max_axis_id = 0
+    for u in all_nodes:
+        if u.op is Ops.RANGE:
+            aid = u.arg[0] if isinstance(u.arg, tuple) else int(u.arg)
+            if isinstance(aid, int) and aid > max_axis_id:
+                max_axis_id = aid
+
+    for br in batch_ranges:
+        try:
+            sz = int(br.src[0].ssimplify())
+        except Exception:
+            continue
+        if sz < 4:
+            continue
+
+        # Collect candidate divisors `d` from MOD/FLOORMOD/IDIV/FLOORDIV/SHR directly involving `br`
+        divisors: set[int] = set()
+        for root in (a_expr, b_expr):
+            for u in root.toposort():
+                if u.op.name in ("MOD", "FLOORMOD", "IDIV", "FLOORDIV", "SHR") and len(u.src) == 2:
+                    if br not in u.ranges:
+                        continue
+                    c = u.src[1]
+                    if c.op is Ops.CONST and isinstance(c.arg, int):
+                        d = (1 << c.arg) if u.op.name == "SHR" else c.arg
+                        if 1 < d < sz and sz % d == 0:
+                            divisors.add(d)
+        if not divisors:
+            continue
+
+        # Try divisors (prefer larger spatial/channel factors first)
+        for d in sorted(divisors, reverse=True):
+            hi_sz = sz // d
+            lo_sz = d
+            axis_type = br.arg[1] if (isinstance(br.arg, tuple) and len(br.arg) > 1) else None
+            arg_hi = (max_axis_id + 1, axis_type) if axis_type is not None else (max_axis_id + 1)
+            arg_lo = (max_axis_id + 2, axis_type) if axis_type is not None else (max_axis_id + 2)
+            r_hi = UOp(Ops.RANGE, br.dtype, (br.src[0].const_like(hi_sz),), arg_hi)
+            r_lo = UOp(Ops.RANGE, br.dtype, (br.src[0].const_like(lo_sz),), arg_lo)
+            repl = r_hi * br.const_like(d) + r_lo
+
+            try:
+                a_new = a_expr.substitute({br: repl}).simplify()
+                b_new = b_expr.substitute({br: repl}).simplify()
+            except Exception:
+                continue
+
+            a_rs = set(a_new.ranges)
+            b_rs = set(b_new.ranges)
+            if br in a_rs or br in b_rs:
+                continue
+
+            # Check strict separation: A uses only one of {r_hi, r_lo}, B uses only the other!
+            a_has_hi, a_has_lo = (r_hi in a_rs), (r_lo in a_rs)
+            b_has_hi, b_has_lo = (r_hi in b_rs), (r_lo in b_rs)
+            clean_split = (
+                (a_has_lo and not a_has_hi and b_has_hi and not b_has_lo)
+                or (a_has_hi and not a_has_lo and b_has_lo and not b_has_hi)
+            )
+            if not clean_split:
+                continue
+
+            try:
+                out_idx_new = out_idx.substitute({br: repl}).simplify()
+                # Protect `red_uop` identity inside `out_val` via a temporary sentinel so epilogue override_map matches!
+                sentinel = UOp(Ops.NOOP, red_uop.dtype)
+                out_val_new = (
+                    out_val.substitute({red_uop: sentinel})
+                    .substitute({br: repl})
+                    .substitute({sentinel: red_uop})
+                )
+            except Exception:
+                continue
+
+            a_expr, b_expr, out_idx, out_val = a_new, b_new, out_idx_new, out_val_new
+            max_axis_id += 2
+            break
+
+    return a_expr, b_expr, out_idx, out_val
+
+
 def extract_contraction(preopt_ast: Any) -> Optional[ContractionSpec]:
     """Match a general `(B, M, N, K)` contraction in `preopt_ast` (`Ops.SINK`)."""
     from tinygrad.uop.ops import Ops
@@ -409,14 +512,24 @@ def extract_contraction(preopt_ast: Any) -> Optional[ContractionSpec]:
         b_non_k = set(b_expr.ranges) - k_set
         batch_ranges = sorted(a_non_k & b_non_k, key=lambda u: u.arg[0])
 
+    # Automatically split mixed reshaped batch ranges (e.g. Conv2d -> GroupNorm merging (C/G, H*W) into B=36300 -> B=1!)
+    if batch_ranges:
+        a_expr, b_expr, out_idx, out_val = _split_mixed_batch_ranges(
+            a_expr, b_expr, out_idx, out_val, red, batch_ranges, nodes
+        )
+        a_non_k = set(a_expr.ranges) - k_set
+        b_non_k = set(b_expr.ranges) - k_set
+        batch_ranges = sorted(a_non_k & b_non_k, key=lambda u: u.arg[0])
+
     m_ranges = sorted(a_non_k - b_non_k, key=lambda u: u.arg[0])
     n_ranges = sorted(b_non_k - a_non_k, key=lambda u: u.arg[0])
 
-    # Every range in out_idx and out_val must belong to batch_ranges | m_ranges | n_ranges
+    # Every non-reduce range in out_idx and out_val must belong to batch_ranges | m_ranges | n_ranges
     known_out_ranges = set(batch_ranges) | set(m_ranges) | set(n_ranges)
     if not set(out_idx.ranges).issubset(known_out_ranges):
         return None
-    if not set(out_val.ranges).issubset(known_out_ranges):
+    epilogue_only = out_val.substitute({red: red.const_like(0.0)})
+    if not set(epilogue_only.ranges).issubset(known_out_ranges):
         return None
     if not m_ranges or not n_ranges:
         return None

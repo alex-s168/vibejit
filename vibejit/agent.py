@@ -231,7 +231,7 @@ def call_agent(
     if budget["spent_usd"] >= BUDGET_USD:
         raise RuntimeError(f"Budget cap reached: ${budget['spent_usd']:.4f} >= ${BUDGET_USD:.2f}")
 
-    eff_max_tokens = max(max_tokens, 32768) if reasoning else max_tokens
+    eff_max_tokens = max(max_tokens, 16384) if reasoning else max_tokens
     payload = {
         "model": ALLOWED_MODEL,
         "messages": messages,
@@ -250,7 +250,7 @@ def call_agent(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
+        with urllib.request.urlopen(req, timeout=90) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"OpenRouter HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:400]}") from e

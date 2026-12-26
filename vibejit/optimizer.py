@@ -228,18 +228,26 @@ def optimize_hot_kernel(
     do_agent = os.environ.get("VIBEJIT_AGENT", "0") == "1"
     auto_trials_cap = 10
     agent_top_k = 6
-    agent_rounds = 2 if do_agent else 0
+    max_total_agent_rounds = 2
     allow_agent_here = do_agent and (hot_rank == 0 or hot_rank <= agent_top_k) and bool(slang_src)
-    planned_agent = agent_rounds if allow_agent_here else 0
     tui_on = os.environ.get("VIBEJIT_TUI", "1") != "0"
 
     cache = VibeJitCache()
     prev_best = cache.get_best_for_prog(prog_key, gws)
     prev_rounds_done = int(prev_best[1].get("agent_rounds_done") or 0) if prev_best else 0
     prev_feedback_hist: List[str] = list(prev_best[1].get("agent_feedback") or []) if prev_best else []
+    prev_winner = str(prev_best[1].get("winner", "")) if prev_best else ""
 
-    # When agent is OFF, ALWAYS reuse the fastest verified cached winner immediately!
-    if not allow_agent_here and prev_best is not None:
+    # Never waste extra LLM rounds on kernels that already ran `max_total_agent_rounds` OR already won via xmx_* CoopMat!
+    remaining_agent_rounds = max(0, max_total_agent_rounds - prev_rounds_done)
+    if prev_winner.startswith("xmx_"):
+        remaining_agent_rounds = 0
+    if not allow_agent_here:
+        remaining_agent_rounds = 0
+    planned_agent = remaining_agent_rounds
+
+    # Reuse the fastest verified cached winner immediately whenever no new agent rounds remain!
+    if planned_agent == 0 and prev_best is not None:
         pk, hit = prev_best
         cached_spv = cache.load_spv(pk)
         if cached_spv:
@@ -254,7 +262,7 @@ def optimize_hot_kernel(
             return cached_spv, int(hit.get("subgroup_size", 32)), best_gws, hit.get("best_src", slang_src)
 
     next_total_rounds = prev_rounds_done + planned_agent
-    mode_sig = f"vk_v4|cm=dyn2|auto=1:{auto_trials_cap}|agent={int(allow_agent_here)}:{next_total_rounds}"
+    mode_sig = f"vk_v5|cm=dyn2+split|auto=1:{auto_trials_cap}|agent={int(planned_agent > 0)}:{next_total_rounds}"
     fp_key = kernel_fingerprint(prog_key or slang_src, gws, lws, name=name, dtype_sig=mode_sig)
 
     # Snapshot initial writable buffers + capture golden output from baseline
@@ -397,6 +405,10 @@ def optimize_hot_kernel(
         winner = best_auto.stage
 
         # Stage 2: Incremental Verified Reasoning GPU Agent (continues from prior wins + feedback!)
+        # Skip LLM when our universal hardware CoopMat compiler (`xmx_*`) ALREADY won — save LLM budget
+        # for non-CoopMat bottlenecks (GroupNorm, LayerNorm, Softmax, RoPE, MaxPool, Attention bwd, megakernels)!
+        if winner.startswith("xmx_") or "GL_KHR_cooperative_matrix" in (best_src or ""):
+            planned_agent = 0
         agent_records: List[Dict[str, Any]] = []
         feedback_log: List[str] = list(prev_feedback_hist[-4:])
         has_glslc = bool(shutil.which("glslc"))
